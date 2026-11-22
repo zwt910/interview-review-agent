@@ -272,6 +272,8 @@ textarea {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
 }
 
 .topbar {
@@ -301,8 +303,12 @@ textarea {
 
 .workspace {
   flex: 1;
-  padding: 0.5rem 1.5rem 2rem;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0.5rem 1.5rem 1rem;
   animation: fadeUp 0.4s ease-out;
+  display: flex;
+  flex-direction: column;
 }
 
 /* ---------- Buttons ---------- */
@@ -733,6 +739,70 @@ textarea {
 
 /* ---------- Responsive ---------- */
 
+/* ---------- 逐题分析：翻页栏固定在可视区底部 ---------- */
+
+.panel.result-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 逐题分析时底栏自己管下边距，避免 panel 内边距再垫一层空白 */
+.panel.result-panel:has(.tab-body-per-qa) {
+  padding-bottom: 0;
+}
+
+.tab-body {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.tab-body-per-qa {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.per-qa-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.per-qa-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* 底栏在文档流中，不再需要为大块 fixed 占位 */
+  padding-bottom: 0.5rem;
+}
+
+.qa-nav-footer {
+  /* 与滚动区并列的 flex 子项：贴在结果卡片底部，不再用 fixed（会与 panel 的 backdrop-filter 打架） */
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+  /* 左右抵消 panel 内边距，贴齐卡片左右；底部由自身 padding 收紧 */
+  margin: 0 -1.4rem 0;
+  padding: 0.65rem 1.4rem 0.5rem;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 var(--radius) var(--radius);
+  background: var(--panel-solid);
+  box-shadow: 0 -8px 20px rgba(20, 33, 43, 0.06);
+  box-sizing: border-box;
+}
+
+.qa-nav-hint {
+  text-align: center;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  margin: 0.3rem 0 0;
+  overflow: visible;
+}
+
 /* ---------- 逐题导航 ---------- */
 
 .qa-nav {
@@ -740,9 +810,9 @@ textarea {
   align-items: center;
   justify-content: center;
   gap: 1rem;
-  margin-top: 1.25rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 
 .nav-arrow {

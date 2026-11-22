@@ -472,7 +472,7 @@
       : "";
 
     els.workspace.innerHTML = `
-      <div class="panel">
+      <div class="panel result-panel">
         <div class="meta-row">
           <span class="chip">${escapeHtml(vm.position || "待确认")}</span>
           <span>${escapeHtml(statusLabel(vm.status))}</span>
@@ -484,7 +484,7 @@
           <button type="button" class="tab ${state.tab === "report" ? "active" : ""}" data-tab="report">长篇报告</button>
           <button type="button" class="tab ${state.tab === "jd" ? "active" : ""}" data-tab="jd">岗位JD查看</button>
         </div>
-        <div id="tab-body">${body}</div>
+        <div id="tab-body" class="tab-body ${state.tab === "per_qa" ? "tab-body-per-qa" : ""}">${body}</div>
         ${pauseControls}
       </div>
     `;
@@ -507,6 +507,7 @@
     });
 
     if (state.tab === "per_qa") {
+      requestAnimationFrame(() => syncQaNavFooter());
       const prev = document.getElementById("nav-prev");
       const next = document.getElementById("nav-next");
       if (prev) {
@@ -539,6 +540,10 @@
         jumpInput.addEventListener("focus", () => jumpInput.select());
       }
       bindPerQaVersionControls(vm);
+    }
+
+    if (state.tab !== "per_qa") {
+      syncQaNavFooter();
     }
 
     const pauseBtn = document.getElementById("btn-pause-analyze");
@@ -768,6 +773,19 @@
     return total > 0 && completed >= total;
   }
 
+
+  function syncQaNavFooter() {
+    const footer = document.querySelector(".qa-nav-footer");
+    if (!footer) return;
+    // 清除历史 fixed 方案写入的内联定位，避免残留错位
+    footer.style.left = "";
+    footer.style.width = "";
+    footer.style.right = "";
+    footer.style.bottom = "";
+    footer.style.position = "";
+    footer.style.visibility = "";
+    footer.style.display = state.tab === "per_qa" ? "" : "none";
+  }
   function renderPerQaBody(vm) {
     const completed = vm.completedCount || 0;
     if (!completed) {
@@ -849,21 +867,27 @@
       : `<div class="qa-pager">${idx + 1} / ${list.length}</div>`;
 
     return `
-      ${versionBar}
-      ${feedbackNote}
-      <div class="markdown-body">${renderMarkdown(md)}</div>
-      <div class="qa-nav">
-        <button type="button" class="nav-arrow" id="nav-prev" ${atFirst ? "disabled" : ""} aria-label="上一题">‹</button>
-        ${pagerHtml}
-        <button type="button" class="nav-arrow" id="nav-next" ${atLast ? "disabled" : ""} aria-label="下一题">›</button>
+      <div class="per-qa-layout">
+        <div class="per-qa-scroll">
+          ${versionBar}
+          ${feedbackNote}
+          <div class="markdown-body">${renderMarkdown(md)}</div>
+        </div>
+        <div class="qa-nav-footer">
+          <div class="qa-nav">
+            <button type="button" class="nav-arrow" id="nav-prev" ${atFirst ? "disabled" : ""} aria-label="上一题">‹</button>
+            ${pagerHtml}
+            <button type="button" class="nav-arrow" id="nav-next" ${atLast ? "disabled" : ""} aria-label="下一题">›</button>
+          </div>
+          ${
+            vm.totalCount
+              ? `<p class="muted qa-nav-hint">已完成 ${completed} / 共 ${vm.totalCount} 题${
+                  jumpable ? " · 可输入题号跳转" : " · 分析进行中请用左右翻页"
+                }</p>`
+              : ""
+          }
+        </div>
       </div>
-      ${
-        vm.totalCount
-          ? `<p class="muted" style="text-align:center;font-size:0.8rem;margin-top:0.5rem">已完成 ${completed} / 共 ${vm.totalCount} 题${
-              jumpable ? " · 可输入题号跳转" : " · 分析进行中请用左右翻页"
-            }</p>`
-          : ""
-      }
       <div class="modal-backdrop" id="revise-modal" hidden>
         <div class="modal-card" role="dialog" aria-labelledby="revise-title">
           <h3 id="revise-title">按要求修改本分析结果</h3>
@@ -1633,6 +1657,12 @@
     history.replaceState({}, "", "/");
     toast("测试脚本已自动填表，正在点击「开始解析」…", "ok");
     submitBtn.click();
+  }
+
+  
+  if (!window.__qaNavFooterResizeBound) {
+    window.__qaNavFooterResizeBound = true;
+    window.addEventListener("resize", () => syncQaNavFooter());
   }
 
   async function boot() {
