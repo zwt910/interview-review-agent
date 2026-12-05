@@ -261,6 +261,162 @@ textarea {
   margin: 0.15rem 0;
 }
 
+.btn-settings {
+  display: block;
+  width: 100%;
+  margin: 0 0 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-settings:hover {
+  background: var(--surface-2, rgba(0, 0, 0, 0.04));
+  border-color: var(--accent, #2f6fed);
+}
+
+/* ---------- Settings ---------- */
+
+.settings-page {
+  max-width: 720px;
+}
+
+.settings-intro {
+  margin: 0 0 1.25rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.settings-path {
+  margin: 0 0 1.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.settings-stage {
+  margin-bottom: 1.25rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-stage:last-of-type {
+  border-bottom: none;
+}
+
+.settings-stage h3 {
+  margin: 0 0 0.85rem;
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.settings-field {
+  margin-bottom: 0.85rem;
+}
+
+.settings-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.settings-mode {
+  display: inline-flex;
+  gap: 0.15rem;
+  padding: 0.12rem;
+  border-radius: 6px;
+  background: var(--surface-2, rgba(0, 0, 0, 0.05));
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.settings-mode button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 0.2rem 0.45rem;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+  font-size: inherit;
+}
+
+.settings-mode button.active {
+  background: var(--bg, #fff);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.settings-field input[type="text"],
+.settings-field input[type="password"],
+.settings-field input[type="number"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg, #fff);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.settings-key-row {
+  display: flex;
+  gap: 0.4rem;
+  align-items: stretch;
+}
+
+.settings-key-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-key-toggle {
+  flex-shrink: 0;
+  padding: 0 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.settings-key-toggle:hover {
+  color: var(--text);
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin-top: 1.25rem;
+  padding-top: 0.5rem;
+}
+
+.settings-hint {
+  margin: 0.75rem 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
 .muted {
   opacity: 0.85;
 }
@@ -304,7 +460,9 @@ textarea {
 .workspace {
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  /* 新建复盘表单需要整页滚动；结果页由内部 .result-panel 吃满高度并自己滚动 */
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 0.5rem 1.5rem 1rem;
   animation: fadeUp 0.4s ease-out;
   display: flex;
@@ -416,11 +574,13 @@ textarea {
 }
 
 .file-field {
+  position: relative;
   border: 1px dashed rgba(15, 118, 110, 0.35);
   border-radius: 12px;
   padding: 1rem;
   background: rgba(255, 255, 255, 0.65);
   transition: border-color 0.2s ease, background 0.2s ease;
+  cursor: pointer;
 }
 
 .file-field:hover,
@@ -433,24 +593,43 @@ textarea {
   display: block;
   font-weight: 600;
   margin-bottom: 0.35rem;
+  pointer-events: none;
 }
 
 .file-field .hint {
   font-size: 0.8rem;
   color: var(--muted);
-  margin-bottom: 0.7rem;
+  margin-bottom: 0.55rem;
+  pointer-events: none;
 }
 
+/* 隐藏系统「选择文件」按钮，改由整框点击触发 */
 .file-field input[type="file"] {
-  width: 100%;
-  font-size: 0.85rem;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+  opacity: 0;
 }
 
 .file-name {
-  margin-top: 0.55rem;
+  margin-top: 0.15rem;
   font-size: 0.82rem;
   color: var(--accent-deep);
   word-break: break-all;
+  pointer-events: none;
+  min-height: 1.25em;
+}
+
+.file-name:empty::before {
+  content: "点击或拖拽文件到此处";
+  color: var(--muted);
+  font-weight: 500;
 }
 
 .field-title {
@@ -483,6 +662,117 @@ textarea {
   font-size: 0.78rem;
   line-height: 1.55;
   color: var(--muted);
+}
+
+/* ---------- 澄清步骤：一题一框 ---------- */
+
+.wizard-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.wizard-card {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-items: center;
+  column-gap: 0.45rem;
+  row-gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid, #fff);
+  padding: 0.35rem 0.45rem 0.05rem;
+}
+
+.wizard-card-num {
+  grid-column: 1;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  min-width: 1.7rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  font-weight: 700;
+  font-size: 0.78rem;
+  line-height: 1.2;
+}
+
+.wizard-card-del {
+  grid-column: 3;
+  grid-row: 1;
+  align-self: center;
+  font-size: 0.78rem;
+  color: var(--danger, #b42318);
+  padding: 0.15rem 0.35rem;
+  white-space: nowrap;
+}
+
+.field-block .wizard-card-body {
+  grid-column: 2;
+  grid-row: 1;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 0.35rem 0.45rem;
+  font: inherit;
+  line-height: 1.5;
+  resize: none;
+  overflow: hidden;
+  min-height: 2rem;
+  background: transparent;
+  field-sizing: content;
+}
+
+.field-block .wizard-card-body:focus {
+  border-color: rgba(15, 118, 110, 0.35);
+  background: #fff;
+  outline: none;
+}
+
+.wizard-card-add-zone {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  position: relative;
+  height: 14px;
+  margin: 0 -0.45rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wizard-card-add {
+  opacity: 0;
+  pointer-events: none;
+  width: 1.7rem;
+  height: 1.7rem;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 118, 110, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+  font-size: 1.1rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(20, 33, 43, 0.08);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  transform: translateY(2px);
+}
+
+.wizard-card-add-zone:hover .wizard-card-add,
+.wizard-card-add:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
 }
 
 .form-actions {
@@ -669,6 +959,74 @@ textarea {
   text-align: center;
   padding: 3rem 1rem;
   color: var(--muted);
+}
+
+.empty-state.compact {
+  padding: 1.25rem 0.75rem;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.45);
+}
+
+/* ---------- 补充信息查看 ---------- */
+
+.extras-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.extras-section {
+  min-width: 0;
+}
+
+.extras-heading {
+  margin: 0 0 0.65rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.extras-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.65rem;
+}
+
+.extras-filename {
+  font-size: 0.85rem;
+  word-break: break-all;
+}
+
+.resume-preview-frame {
+  display: block;
+  width: 100%;
+  height: min(72vh, 860px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.resume-docx-host {
+  max-height: min(72vh, 860px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.75rem 1rem 1.25rem;
+  background: #fff;
+}
+
+.resume-docx-host .docx-wrapper {
+  background: #fff;
+  padding: 0;
+}
+
+.resume-docx-host .docx-wrapper > section.docx {
+  margin-bottom: 1rem;
+  box-shadow: none;
 }
 
 /* ---------- Toast ---------- */
@@ -924,15 +1282,32 @@ textarea {
   color: var(--accent-deep);
 }
 
+.section-heading-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+  margin: 1.4em 0 0.55em;
+}
+
+.section-heading-row > h3 {
+  margin: 0;
+}
+
 .version-chip.revise-chip {
-  margin-left: auto;
   flex-shrink: 0;
+  margin: 0;
+  /* 与结果页岗位名称 .chip 同色 */
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-deep);
 }
 
 .version-chip.revise-chip:hover:not(:disabled) {
   background: var(--accent-soft);
-  border-color: rgba(15, 118, 110, 0.4);
+  border-color: rgba(15, 118, 110, 0.35);
   color: var(--accent-deep);
+  filter: brightness(0.97);
 }
 
 .version-chip.revise-chip:disabled {
@@ -1083,6 +1458,15 @@ textarea {
   padding: 0.65rem 0.8rem;
   background: #fff;
   resize: vertical;
+}
+
+/* 首页：岗位 JD / 简历注释随内容伸缩；空时一行高 */
+.field-block textarea.autosize-textarea {
+  resize: none;
+  overflow: hidden;
+  min-height: 2.4rem;
+  line-height: 1.5;
+  field-sizing: content;
 }
 
 .resume-notes-block {

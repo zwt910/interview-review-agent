@@ -16,3 +16,6 @@ pydantic>=2.9.0
 pydantic-settings>=2.6.0
 python-dotenv>=1.0.1
 aiofiles>=24.1.0
+
+# 桌面窗口（run_desktop.py / 绿色版）；纯 Web 开发可不用
+pywebview>=5.0

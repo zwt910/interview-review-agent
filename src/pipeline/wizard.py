@@ -224,8 +224,15 @@ class ParseWizard:
             "message": "请核对转写文稿，可编辑后点击下一步",
         }
 
+    @staticmethod
+    def _norm_text(s: str) -> str:
+        return (s or "").replace("\r\n", "\n").strip()
+
     def confirm_transcript(self, session_id: str, transcript_text: str) -> dict:
-        """用户确认转写稿 → 澄清问题。"""
+        """用户确认转写稿 → 澄清问题。
+
+        若正文相对已落盘转写稿未改，且已有问题列表，则跳过模型直接进入步骤2。
+        """
         set_session_id(session_id)
         text = (transcript_text or "").strip()
         if not text:
@@ -233,9 +240,31 @@ class ParseWizard:
         if not self.store.exists(session_id):
             raise FileNotFoundError(f"会话不存在: {session_id}")
 
+        detail = self.store.get_detail(session_id)
+        existing_qs = (detail.clarified_questions or "").strip()
+        if self._norm_text(text) == self._norm_text(detail.cleaned_transcript) and existing_qs:
+            self.store.update_meta_fields(
+                session_id,
+                status=SessionStatus.AWAITING_QUESTIONS,
+                workflow_step="questions",
+            )
+            logger.info(
+                with_ctx(
+                    "向导澄清问题跳过模型（转写未改且已有问题列表） chars=%s",
+                    session_id=session_id,
+                ),
+                len(existing_qs),
+            )
+            return {
+                "session_id": session_id,
+                "workflow_step": "questions",
+                "clarified_questions": detail.clarified_questions,
+                "skipped_llm": True,
+                "message": "转写未修改，已恢复上次问题列表",
+            }
+
         self.store.save_text_artifact(session_id, "cleaned_transcript.txt", text)
         resume_summary = self._load_resume_summary(session_id)
-        detail = self.store.get_detail(session_id)
         notes = normalize_resume_notes(detail.resume_notes)
 
         t0 = time.perf_counter()
@@ -276,11 +305,15 @@ class ParseWizard:
             "session_id": session_id,
             "workflow_step": "questions",
             "clarified_questions": questions,
+            "skipped_llm": False,
             "message": "请核对澄清后的问题列表，可编辑后点击下一步",
         }
 
     def confirm_questions(self, session_id: str, questions_text: str) -> dict:
-        """用户确认问题列表 → 生成 QA。"""
+        """用户确认问题列表 → 生成 QA。
+
+        若问题列表相对已落盘内容未改，且已有问答对，则跳过模型直接进入步骤3。
+        """
         set_session_id(session_id)
         qs = (questions_text or "").strip()
         if not qs:
@@ -288,8 +321,30 @@ class ParseWizard:
         if not self.store.exists(session_id):
             raise FileNotFoundError(f"会话不存在: {session_id}")
 
-        self.store.save_text_artifact(session_id, "clarified_questions.md", qs)
         detail = self.store.get_detail(session_id)
+        existing_qa = (detail.interview_qa_md or "").strip()
+        if self._norm_text(qs) == self._norm_text(detail.clarified_questions) and existing_qa:
+            self.store.update_meta_fields(
+                session_id,
+                status=SessionStatus.AWAITING_QA,
+                workflow_step="qa",
+            )
+            logger.info(
+                with_ctx(
+                    "向导生成QA跳过模型（问题未改且已有问答对） chars=%s",
+                    session_id=session_id,
+                ),
+                len(existing_qa),
+            )
+            return {
+                "session_id": session_id,
+                "workflow_step": "qa",
+                "interview_qa_md": detail.interview_qa_md,
+                "skipped_llm": True,
+                "message": "问题未修改，已恢复上次问答对",
+            }
+
+        self.store.save_text_artifact(session_id, "clarified_questions.md", qs)
         transcript = detail.cleaned_transcript
         if not transcript.strip():
             raise ValueError("缺少转写文稿，请先完成上一步")
@@ -328,8 +383,51 @@ class ParseWizard:
             "session_id": session_id,
             "workflow_step": "qa",
             "interview_qa_md": qa_md,
+            "skipped_llm": False,
             "message": "请核对问答对，可编辑后开始逐题分析",
         }
+
+    def go_back(self, session_id: str, from_step: str, content: str = "") -> dict:
+        """从当前澄清步返回上一步：先落盘当前草稿，再切回上一确认态。"""
+        set_session_id(session_id)
+        if not self.store.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        step = (from_step or "").strip()
+        draft = content if content is not None else ""
+
+        if step == "questions":
+            self.store.save_text_artifact(session_id, "clarified_questions.md", draft)
+            self.store.update_meta_fields(
+                session_id,
+                status=SessionStatus.AWAITING_TRANSCRIPT,
+                workflow_step="transcript",
+            )
+            detail = self.store.get_detail(session_id)
+            logger.info(with_ctx("向导返回上一步 questions→transcript", session_id=session_id))
+            return {
+                "session_id": session_id,
+                "workflow_step": "transcript",
+                "cleaned_transcript": detail.cleaned_transcript or "",
+                "message": "已返回转写确认；当前问题草稿已保存",
+            }
+
+        if step == "qa":
+            self.store.save_text_artifact(session_id, "interview_qa.md", draft)
+            self.store.update_meta_fields(
+                session_id,
+                status=SessionStatus.AWAITING_QUESTIONS,
+                workflow_step="questions",
+            )
+            detail = self.store.get_detail(session_id)
+            logger.info(with_ctx("向导返回上一步 qa→questions", session_id=session_id))
+            return {
+                "session_id": session_id,
+                "workflow_step": "questions",
+                "clarified_questions": detail.clarified_questions or "",
+                "message": "已返回问题确认；当前问答草稿已保存",
+            }
+
+        raise ValueError("from_step 仅支持 questions 或 qa")
 
     def save_qa_draft(self, session_id: str, interview_qa_md: str) -> SessionMeta:
         md = (interview_qa_md or "").strip()

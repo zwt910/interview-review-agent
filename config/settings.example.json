@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "stages": {
+    "resume": {
+      "base_url": { "mode": "value", "value": "https://api.deepseek.com", "env_name": "" },
+      "api_key": { "mode": "env", "value": "", "env_name": "interview" },
+      "model": { "mode": "value", "value": "deepseek-flash", "env_name": "" },
+      "temperature": { "mode": "value", "value": "", "env_name": "" },
+      "max_tokens": { "mode": "value", "value": "", "env_name": "" }
+    },
+    "dialogue": {
+      "base_url": { "mode": "value", "value": "https://api.deepseek.com", "env_name": "" },
+      "api_key": { "mode": "env", "value": "", "env_name": "interview" },
+      "model": { "mode": "value", "value": "deepseek-flash", "env_name": "" },
+      "temperature": { "mode": "value", "value": "", "env_name": "" },
+      "max_tokens": { "mode": "value", "value": "", "env_name": "" }
+    },
+    "analysis": {
+      "base_url": { "mode": "value", "value": "https://api.deepseek.com", "env_name": "" },
+      "api_key": { "mode": "env", "value": "", "env_name": "interview" },
+      "model": { "mode": "value", "value": "deepseek-v4-pro", "env_name": "" },
+      "temperature": { "mode": "value", "value": "", "env_name": "" },
+      "max_tokens": { "mode": "value", "value": "", "env_name": "" }
+    }
+  }
+}

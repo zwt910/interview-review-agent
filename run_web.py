@@ -54,12 +54,14 @@ def main() -> int:
         force=True,
     )
 
-    cfg = get_llm_config()
-    if cfg.api_key:
-        print(f"已读取环境变量 interview（长度 {len(cfg.api_key)}）")
+    from config.llm_config import resolved_api_key
+
+    key = resolved_api_key()
+    if key:
+        print(f"已配置 API Key（长度 {len(key)}）")
     else:
-        print("警告：未读到环境变量 interview，生成复盘时会认证失败。")
-        print("请在 Windows 用户环境变量中设置 interview = 你的 DeepSeek API Key")
+        print("警告：未配置 API Key，生成复盘时会失败。")
+        print("请在页面侧边栏底部「设置」中填写，或（仅源码开发）配置 .env / 环境变量 interview")
 
     url = f"http://{args.host}:{args.port}/"
     if not args.no_browser:

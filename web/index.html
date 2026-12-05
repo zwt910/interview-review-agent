@@ -7,9 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261122h" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261205a" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script defer src="/static/js/app.js?v=20261122h"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.min.js"></script>
+  <script defer src="/static/js/app.js?v=20261205a"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -30,6 +32,7 @@
       <div class="session-list" id="session-list" role="list"></div>
 
       <footer class="sidebar-foot">
+        <button type="button" class="btn-settings" id="btn-settings">设置</button>
         <p>不脱敏 · 请注意隐私</p>
         <p class="muted">数据保存在本机 data/sessions</p>
       </footer>

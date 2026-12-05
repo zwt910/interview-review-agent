@@ -37,7 +37,7 @@ class LLMClient:
     def __init__(self, config: Any = None):
         self.config = config or get_llm_config()
         if not self.config.api_key:
-            logger.warning("环境变量 interview（API Key）未配置，调用大模型将会失败")
+            logger.warning("API Key 未配置，调用大模型将会失败（请在设置中配置）")
         else:
             logger.info(
                 "LLM 客户端就绪 model=%s base_url=%s key_len=%s thinking=%s",
@@ -132,6 +132,19 @@ class LLMClient:
         )
         raise RuntimeError(f"模型返回空内容{hint}")
 
+    def _format_call_error(self, last_err: Optional[Exception]) -> str:
+        if not (self.config.api_key or "").strip():
+            return "请先在设置中配置 API Key（侧边栏底部「设置」）"
+        msg = str(last_err or "")
+        low = msg.lower()
+        if "401" in msg or "unauthorized" in low or "authentication" in low:
+            return "API Key 无效或未授权，请到侧边栏底部「设置」检查后重试"
+        return f"LLM 调用失败（已重试 {self.config.max_retries} 次）: {last_err}"
+
+    def _ensure_api_key(self) -> None:
+        if not (self.config.api_key or "").strip():
+            raise RuntimeError("请先在设置中配置 API Key（侧边栏底部「设置」）")
+
     def chat(
         self,
         prompt: str,
@@ -140,6 +153,7 @@ class LLMClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
     ) -> str:
+        self._ensure_api_key()
         last_err: Optional[Exception] = None
         prompt_len = len(prompt or "")
         for attempt in range(1, self.config.max_retries + 1):
@@ -181,7 +195,7 @@ class LLMClient:
                 )
                 if attempt < self.config.max_retries:
                     time.sleep(min(2 ** attempt, 8))
-        raise RuntimeError(f"LLM 调用失败（已重试 {self.config.max_retries} 次）: {last_err}")
+        raise RuntimeError(self._format_call_error(last_err))
 
     async def achat(
         self,
@@ -191,6 +205,7 @@ class LLMClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
     ) -> str:
+        self._ensure_api_key()
         last_err: Optional[Exception] = None
         prompt_len = len(prompt or "")
         for attempt in range(1, self.config.max_retries + 1):
@@ -232,7 +247,7 @@ class LLMClient:
                 )
                 if attempt < self.config.max_retries:
                     await asyncio.sleep(min(2 ** attempt, 8))
-        raise RuntimeError(f"LLM 调用失败（已重试 {self.config.max_retries} 次）: {last_err}")
+        raise RuntimeError(self._format_call_error(last_err))
 
 
 @lru_cache

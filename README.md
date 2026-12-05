@@ -1,31 +1,28 @@
 # 面试复盘助手（后端 + 算法）
 
-真实面试复盘工作台：上传对话与岗位（可选简历/注释/JD）→ 三步文本澄清 → 逐题分析 → 报告与单题多版本修订；本地 Web 与 API 一体启动，历史会话可回看且不重复调用模型。
+真实面试复盘工作台：上传对话与岗位（可选简历/注释/JD）→ 三步文本澄清 → 逐题分析 → 报告与单题多版本修订；可打成 **Windows 绿色版独立窗口**，也可源码用本地 Web；历史会话可回看且不重复调用模型。
 
 | 文档 | 用途 |
 |------|------|
 | `docs/产品规格.md` | 当前生效的能力与规则（维护真相源） |
 | `CHANGELOG.md` | 版本变更记录 |
-| `模型配置指南.md` | 模型与环境变量配置 |
+| `模型配置指南.md` | 设置页与模型配置 |
 | `产品介绍-产品经理视角.md` | 产品定位与设计叙事 |
 
 ## 目录结构
 
 ```
 config/
-  llm_config.py          # 大模型与业务配置（独立文件）
+  llm_config.py          # 大模型与业务配置
+  user_settings.py       # 应用内设置（settings.json）
+  settings.example.json  # 设置模板（无 Key）
+packaging/               # Windows 绿色版打包脚本
 prompts/                 # 提示词模板
-web/                     # 本地前端（HTML/CSS/JS）
-src/
-  models/                # 数据结构 + 会话模型
-  storage/session_store.py  # 会话持久化（历史侧边栏）
-  parsers/               # FR1 文本提取
-  llm/client.py          # 大模型客户端
-  services/              # FR2–FR6 业务逻辑
-  pipeline/              # 端到端编排
-  api/                   # FastAPI（同时托管前端）
+web/                     # 前端（HTML/CSS/JS）
+src/                     # API / 流水线 / 存储
 data/sessions/           # 历史会话落盘目录
-run_web.py               # 一键启动本地页面
+run_desktop.py           # 桌面窗口入口（推荐分发）
+run_web.py               # 浏览器开发入口
 main.py                  # CLI
 ```
 
@@ -45,21 +42,33 @@ main.py                  # CLI
 | `POST /api/v1/sessions/stream` | SSE 流式生成（进度 + 逐题推送；推荐） |
 | `POST /api/v1/sessions` | 阻塞至全部完成（兼容；岗位必填） |
 
-## 快速开始（推荐：本地页面）
+## 快速开始
+
+### A. Windows 绿色版（发给别人用）
+
+在已装好依赖的开发机上构建：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+```
+
+产物在 `dist\InterviewReview\`：整夹拷贝即可。对方双击 `InterviewReview.exe`，在侧边栏底部「设置」填写 API Key 等后使用。无需安装 Python。
+
+### B. 源码开发
 
 ```bash
 # 1. 安装依赖
 pip install -r requirements.txt
 
-# 2. 配置大模型
-copy .env.example .env
-# 编辑 .env，填写 interview（API Key）；默认 DeepSeek deepseek-v4-pro
+# 2. 启动（二选一）
+python run_desktop.py          # 独立窗口
+python run_web.py              # 浏览器 http://127.0.0.1:8000/
 
-# 3. 启动本地 Web（浏览器打开 http://127.0.0.1:8000/）
-python run_web.py
+# 3. 在侧边栏底部「设置」配置各环节模型（推荐）
+#    源码也可选：copy .env.example .env 后填写 interview 作为回退
 ```
 
-页面能力：新建复盘（上传）· 历史会话侧边栏 · 报告/问答回看 · 重命名/删除/下载。
+页面能力：新建复盘 · 历史侧边栏 · 设置 · 报告/问答回看 · 重命名/删除/下载。
 
 ### CLI（可选）
 

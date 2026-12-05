@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.llm_config import get_settings
+from config.paths import get_project_root, get_resource_root
 from src.api.middleware import RequestLoggingMiddleware
 from src.api.routes import router
 from src.utils.logging_setup import setup_logging
@@ -30,7 +31,11 @@ _log_dir = setup_logging(
     backup_count=_settings.log_backup_count,
 )
 
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+WEB_DIR = get_resource_root() / "web"
+if not WEB_DIR.is_dir():
+    WEB_DIR = get_project_root() / "web"
+if not WEB_DIR.is_dir():
+    WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 
 app = FastAPI(
     title="面试复盘助手",

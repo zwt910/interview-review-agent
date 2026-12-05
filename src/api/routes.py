@@ -8,10 +8,12 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from config.llm_config import clear_config_caches, resolved_api_key
+from config.user_settings import apply_settings_payload, settings_public_dict
 from src.models.session import SessionCreateResponse, SessionStatus
 from src.parsers.docx_parser import parse_docx
 from src.parsers.exceptions import ParseError
@@ -28,6 +30,14 @@ from src.utils.request_context import get_request_id, set_request_id, set_sessio
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
+
+
+def _require_api_key_configured() -> None:
+    if not resolved_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="请先在设置中配置 API Key（侧边栏底部「设置」）",
+        )
 
 
 async def _read_upload(f: Optional[UploadFile]) -> tuple[Optional[bytes], Optional[str]]:
@@ -68,9 +78,31 @@ class TextConfirmBody(BaseModel):
     content: str = Field(..., min_length=1)
 
 
+class WizardBackBody(BaseModel):
+    from_step: str = Field(..., description="当前步骤：questions | qa")
+    content: str = Field("", description="当前步草稿正文，允许为空")
+
+
 class ReviseBody(BaseModel):
     feedback: str = Field(..., min_length=1, max_length=8000)
     base_version: int = Field(..., ge=1, description="当前查看的版本号")
+
+
+@router.get("/settings")
+async def get_settings_api():
+    """读取应用内模型设置（落盘于软件根目录 config/settings.json）。"""
+    return settings_public_dict()
+
+
+@router.put("/settings")
+async def put_settings_api(body: dict = Body(...)):
+    """保存设置并立即生效（清空 LLM 客户端缓存）。"""
+    try:
+        apply_settings_payload(body if isinstance(body, dict) else {})
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"保存设置失败：{e}") from e
+    clear_config_caches()
+    return {"ok": True, **settings_public_dict()}
 
 
 @router.get("/resume-notes/history")
@@ -282,6 +314,31 @@ async def get_session_artifact(session_id: str, name: str):
     return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
 
 
+@router.get("/sessions/{session_id}/uploads/resume")
+async def get_session_resume_upload(session_id: str, download: bool = False):
+    """回看用户上传的简历原文件（PDF/DOCX）；默认 inline 便于页内预览。"""
+    store = get_session_store()
+    try:
+        path, filename = store.get_resume_upload(session_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from None
+
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        media = "application/pdf"
+    elif suffix == ".docx":
+        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        media = "application/octet-stream"
+
+    return FileResponse(
+        path,
+        media_type=media,
+        filename=filename,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
 async def _resolve_job_description(
     jd_text: Optional[str],
     jd_file: Optional[UploadFile],
@@ -320,6 +377,7 @@ async def wizard_start(
     title: Optional[str] = Form(None),
 ):
     """上传文件 → 简历摘要 + 文稿转写，返回可编辑转写稿。"""
+    _require_api_key_configured()
     pos = (position or "").strip()
     if not pos:
         raise HTTPException(status_code=400, detail="面试岗位为必填项")
@@ -349,6 +407,8 @@ async def wizard_start(
         )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("向导启动失败")
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
@@ -357,6 +417,7 @@ async def wizard_start(
 @router.post("/sessions/{session_id}/wizard/confirm-transcript")
 async def wizard_confirm_transcript(session_id: str, body: TextConfirmBody):
     """确认转写稿 → 澄清问题列表。"""
+    _require_api_key_configured()
     wizard = ParseWizard()
     try:
         return wizard.confirm_transcript(session_id, body.content)
@@ -364,6 +425,8 @@ async def wizard_confirm_transcript(session_id: str, body: TextConfirmBody):
         raise HTTPException(status_code=404, detail="会话不存在") from None
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("澄清问题失败")
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
@@ -372,6 +435,7 @@ async def wizard_confirm_transcript(session_id: str, body: TextConfirmBody):
 @router.post("/sessions/{session_id}/wizard/confirm-questions")
 async def wizard_confirm_questions(session_id: str, body: TextConfirmBody):
     """确认问题列表 → 生成 QA markdown。"""
+    _require_api_key_configured()
     wizard = ParseWizard()
     try:
         return wizard.confirm_questions(session_id, body.content)
@@ -379,8 +443,25 @@ async def wizard_confirm_questions(session_id: str, body: TextConfirmBody):
         raise HTTPException(status_code=404, detail="会话不存在") from None
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("生成 QA 失败")
+        raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
+
+
+@router.post("/sessions/{session_id}/wizard/back")
+async def wizard_go_back(session_id: str, body: WizardBackBody):
+    """澄清向导返回上一步：保存当前草稿并切回上一确认态。"""
+    wizard = ParseWizard()
+    try:
+        return wizard.go_back(session_id, body.from_step, body.content)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("向导返回上一步失败")
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
 
 
@@ -389,6 +470,7 @@ async def wizard_analyze_stream(
     session_id: str, body: TextConfirmBody, request: Request
 ):
     """确认 QA 后 SSE 逐题分析（提交可编辑后的 interview_qa.md）。"""
+    _require_api_key_configured()
     store = get_session_store()
     if not store.exists(session_id):
         raise HTTPException(status_code=404, detail="会话不存在")

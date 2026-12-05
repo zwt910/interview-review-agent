@@ -9,6 +9,7 @@ build/
 .venv/
 venv/
 .env
+config/settings.json
 
 # IDE
 .idea/

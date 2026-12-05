@@ -9,7 +9,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PROMPTS_DIR = Path(__file__).resolve().parent
+from config.paths import get_project_root, get_resource_root
+
+_pkg_dir = Path(__file__).resolve().parent
+_candidates = [
+    get_resource_root() / "prompts",
+    get_project_root() / "prompts",
+    _pkg_dir,
+]
+PROMPTS_DIR = next((p for p in _candidates if p.is_dir()), _pkg_dir)
 
 PROMPT_FILES = {
     "resume_summary": "resume_summary.txt",

@@ -12,18 +12,32 @@
     topbarTitle: document.getElementById("topbar-title"),
     topbarActions: document.getElementById("topbar-actions"),
     btnNew: document.getElementById("btn-new"),
+    btnSettings: document.getElementById("btn-settings"),
     btnToggle: document.getElementById("btn-toggle-sidebar"),
     toastHost: document.getElementById("toast-host"),
   };
+
+  const SETTINGS_STAGES = [
+    { id: "resume", label: "简历摘要" },
+    { id: "dialogue", label: "对话整理" },
+    { id: "analysis", label: "逐题分析" },
+  ];
+  const SETTINGS_FIELDS = [
+    { id: "base_url", label: "Base URL", kind: "text" },
+    { id: "api_key", label: "API Key", kind: "secret" },
+    { id: "model", label: "模型名", kind: "text" },
+    { id: "temperature", label: "温度（可选）", kind: "text", optional: true },
+    { id: "max_tokens", label: "max_tokens（可选）", kind: "text", optional: true },
+  ];
 
   const state = {
     sessions: [],
     activeId: null,
     detail: null,
-    tab: "per_qa", // per_qa | report | jd
+    tab: "per_qa", // per_qa | report | extras
     qaIndex: 0,
     generating: false,
-    live: null, // { sessionId, qaItems, analyses, completedCount, totalCount, reviewMd, jd, position, title, paused, done }
+    live: null, // { sessionId, qaItems, analyses, completedCount, totalCount, reviewMd, jd, resumeNotes, resumeFilename, hasResume, position, title, paused, done }
     jdMode: "text", // text | file
     selectedVersions: {}, // { qa_id: versionNumber } 刷新后默认最新
     revising: false,
@@ -389,6 +403,10 @@
         totalCount: state.live.totalCount,
         reviewMd: state.live.reviewMd,
         jd: state.live.jd,
+        resumeNotes: state.live.resumeNotes || "",
+        resumeFilename: state.live.resumeFilename || "",
+        hasResume: !!state.live.hasResume,
+        resumeExt: fileExt(state.live.resumeFilename || ""),
         warnings: state.live.warnings || [],
         analyzing: !state.live.done,
         paused,
@@ -400,6 +418,7 @@
     const analyzing =
       m.status === "running" || m.status === "analyzing" || m.status === "paused";
     const analyses = d.analyses || [];
+    const resumeFilename = m.resume_filename || "";
     return {
       sessionId: m.session_id,
       title: m.title,
@@ -411,6 +430,10 @@
       totalCount: (d.qa_items || []).length,
       reviewMd: d.interview_review_md || "",
       jd: d.job_description || "",
+      resumeNotes: d.resume_notes || "",
+      resumeFilename,
+      hasResume: !!m.has_resume,
+      resumeExt: fileExt(resumeFilename),
       warnings: m.warnings || [],
       analyzing,
       paused: m.status === "paused",
@@ -446,10 +469,12 @@
       body = renderPerQaBody(vm);
     } else if (state.tab === "report") {
       body = `<div class="markdown-body">${renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_")}</div>`;
+    } else if (state.tab === "extras") {
+      body = renderExtrasBody(vm);
     } else {
-      body = vm.jd
-        ? `<pre class="raw-box">${escapeHtml(vm.jd)}</pre>`
-        : `<div class="empty-state">未上传岗位 JD</div>`;
+      // 兼容旧 tab=jd
+      state.tab = "extras";
+      body = renderExtrasBody(vm);
     }
 
     const badge = vm.analyzing
@@ -482,7 +507,7 @@
         <div class="tabs">
           <button type="button" class="tab ${state.tab === "per_qa" ? "active" : ""}" data-tab="per_qa">逐题分析</button>
           <button type="button" class="tab ${state.tab === "report" ? "active" : ""}" data-tab="report">长篇报告</button>
-          <button type="button" class="tab ${state.tab === "jd" ? "active" : ""}" data-tab="jd">岗位JD查看</button>
+          <button type="button" class="tab ${state.tab === "extras" || state.tab === "jd" ? "active" : ""}" data-tab="extras">补充信息查看</button>
         </div>
         <div id="tab-body" class="tab-body ${state.tab === "per_qa" ? "tab-body-per-qa" : ""}">${body}</div>
         ${pauseControls}
@@ -505,6 +530,10 @@
         renderResultView();
       });
     });
+
+    if (state.tab === "extras" || state.tab === "jd") {
+      requestAnimationFrame(() => mountExtrasPreview());
+    }
 
     if (state.tab === "per_qa") {
       requestAnimationFrame(() => syncQaNavFooter());
@@ -786,6 +815,92 @@
     footer.style.visibility = "";
     footer.style.display = state.tab === "per_qa" ? "" : "none";
   }
+
+  function fileExt(name) {
+    const m = /\.([a-z0-9]+)$/i.exec(name || "");
+    return m ? `.${m[1].toLowerCase()}` : "";
+  }
+
+  function resumeUploadUrl(sessionId, download = false) {
+    const base = `${API}/sessions/${encodeURIComponent(sessionId)}/uploads/resume`;
+    return download ? `${base}?download=1` : base;
+  }
+
+  function renderResumePreview(vm) {
+    if (!vm.hasResume) {
+      return `<div class="empty-state compact">未上传简历</div>`;
+    }
+    const name = escapeHtml(vm.resumeFilename || "简历文件");
+    const previewUrl = resumeUploadUrl(vm.sessionId, false);
+    const downloadUrl = resumeUploadUrl(vm.sessionId, true);
+    const toolbar = `
+      <div class="extras-toolbar">
+        <span class="muted extras-filename">${name}</span>
+        <a class="btn-secondary" href="${downloadUrl}">下载原文件</a>
+      </div>`;
+    const ext = (vm.resumeExt || "").toLowerCase();
+    if (ext === ".pdf") {
+      return `${toolbar}<iframe class="resume-preview-frame" title="简历 PDF 预览" src="${escapeHtml(
+        previewUrl
+      )}"></iframe>`;
+    }
+    if (ext === ".docx") {
+      return `${toolbar}<div class="resume-docx-host" id="resume-docx-host" data-src="${escapeHtml(
+        previewUrl
+      )}">正在加载 Word 预览…</div>`;
+    }
+    return `${toolbar}<div class="empty-state compact">暂不支持该格式的页内预览，请下载原文件查看。</div>`;
+  }
+
+  function renderExtrasBody(vm) {
+    const jdBlock = vm.jd
+      ? `<pre class="raw-box">${escapeHtml(vm.jd)}</pre>`
+      : `<div class="empty-state compact">未提供岗位 JD</div>`;
+    const notes = (vm.resumeNotes || "").trim();
+    const notesBlock = notes
+      ? `<pre class="raw-box">${escapeHtml(notes)}</pre>`
+      : `<div class="empty-state compact">未填写简历注释</div>`;
+    return `
+      <div class="extras-view">
+        <section class="extras-section">
+          <h3 class="extras-heading">简历原文</h3>
+          ${renderResumePreview(vm)}
+        </section>
+        <section class="extras-section">
+          <h3 class="extras-heading">岗位 JD</h3>
+          ${jdBlock}
+        </section>
+        <section class="extras-section">
+          <h3 class="extras-heading">简历注释</h3>
+          ${notesBlock}
+        </section>
+      </div>`;
+  }
+
+  async function mountExtrasPreview() {
+    const host = document.getElementById("resume-docx-host");
+    if (!host) return;
+    const src = host.dataset.src;
+    if (!src) return;
+    if (typeof docx === "undefined" || typeof docx.renderAsync !== "function") {
+      host.textContent = "Word 预览组件未加载，请下载原文件查看。";
+      return;
+    }
+    try {
+      const res = await fetch(src);
+      if (!res.ok) throw new Error(`加载失败 (${res.status})`);
+      const buf = await res.arrayBuffer();
+      host.innerHTML = "";
+      await docx.renderAsync(buf, host, null, {
+        className: "docx-preview",
+        inWrapper: true,
+        breakPages: true,
+      });
+    } catch (e) {
+      host.textContent = `Word 预览失败：${e.message || e}。请下载原文件查看。`;
+    }
+  }
+
   function renderPerQaBody(vm) {
     const completed = vm.completedCount || 0;
     if (!completed) {
@@ -832,7 +947,7 @@
 
     const versionBar =
       versions.length > 0
-        ? `<div class="version-bar" aria-label="分析版本与修改">
+        ? `<div class="version-bar" aria-label="分析版本">
             <div class="version-bar-left" role="tablist">
               ${versions
                 .map((v) => {
@@ -847,9 +962,15 @@
                   : ""
               }
             </div>
-            ${reviseBtn}
           </div>`
         : "";
+
+    // 把修改按钮挂到「4. 合理回答」标题同行
+    let bodyHtml = renderMarkdown(md);
+    bodyHtml = bodyHtml.replace(
+      /(<h3[^>]*>\s*4\.\s*合理回答（改进示例）\s*<\/h3>)/,
+      `<div class="section-heading-row">$1${reviseBtn}</div>`
+    );
 
     const feedbackNote =
       curAnalysis?.user_feedback
@@ -871,7 +992,7 @@
         <div class="per-qa-scroll">
           ${versionBar}
           ${feedbackNote}
-          <div class="markdown-body">${renderMarkdown(md)}</div>
+          <div class="markdown-body">${bodyHtml}</div>
         </div>
         <div class="qa-nav-footer">
           <div class="qa-nav">
@@ -995,22 +1116,27 @@
         <p class="lead">上传后将分步转写文稿、澄清问题、生成问答对，每步均可编辑确认，再进入逐题分析。</p>
 
         <div class="field-block">
+          <label for="session-title">会话标题（可选）</label>
+          <input type="text" id="session-title" placeholder="例如：某厂产品岗一面" maxlength="200" />
+        </div>
+
+        <div class="field-block">
           <label for="session-position">面试岗位 <span class="req">*</span></label>
           <div class="hint">必填。将写入逐题分析提示词，用于评价与改进回答。</div>
           <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
         </div>
 
         <form id="review-form" class="upload-grid" autocomplete="off">
-          <div class="file-field" data-drop="dialogue">
+          <div class="file-field" data-drop="dialogue" role="button" tabindex="0" aria-label="上传面试对话">
             <label>面试对话（必填）</label>
-            <div class="hint">仅支持 .docx</div>
-            <input type="file" id="file-dialogue" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required />
+            <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+            <input type="file" id="file-dialogue" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required tabindex="-1" />
             <div class="file-name" id="name-dialogue"></div>
           </div>
-          <div class="file-field" data-drop="resume">
+          <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
             <label>简历（可选）</label>
-            <div class="hint">支持 .pdf / .docx</div>
-            <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+            <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
+            <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
             <div class="file-name" id="name-resume"></div>
           </div>
         </form>
@@ -1018,7 +1144,7 @@
         <div class="field-block resume-notes-block" id="resume-notes-block">
           <label for="resume-notes">简历注释（可选）</label>
           <div class="hint">写在简历上传下方。补充项目背景、指标口径、文稿里没说清的经历等，帮助 AI 更懂你；不填不影响原流程。开始解析后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
-          <textarea id="resume-notes" rows="4" placeholder="例如：某某项目里我负责的评测指标实际是…；离职原因文稿里没写全…"></textarea>
+          <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…；离职原因文稿里没写全…"></textarea>
           <div class="notes-history" id="notes-history">
             <div class="notes-history-head">历史注释</div>
             <div class="notes-history-list" id="notes-history-list">
@@ -1035,20 +1161,15 @@
             <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
           </div>
           <div id="jd-panel-text" class="jd-panel">
-            <textarea id="job-description" rows="5" placeholder="粘贴岗位职责与要求…"></textarea>
+            <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
           </div>
           <div id="jd-panel-file" class="jd-panel" hidden>
-            <div class="file-field" data-drop="jd">
-              <div class="hint">仅支持 .docx</div>
-              <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+            <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
+              <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+              <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
               <div class="file-name" id="name-jd"></div>
             </div>
           </div>
-        </div>
-
-        <div class="field-block">
-          <label for="session-title">会话标题（可选）</label>
-          <input type="text" id="session-title" placeholder="例如：某厂产品岗一面" maxlength="200" />
         </div>
 
         <p class="privacy-note">本服务不脱敏。结果保存在本机 data/sessions。</p>
@@ -1108,12 +1229,21 @@
         if (mode === "text") {
           jdInput.value = "";
           document.getElementById("name-jd").textContent = "";
+          requestAnimationFrame(() =>
+            autosizeTextarea(document.getElementById("job-description"), 36)
+          );
         } else {
           const ta = document.getElementById("job-description");
-          if (ta) ta.value = "";
+          if (ta) {
+            ta.value = "";
+            autosizeTextarea(ta, 36);
+          }
         }
       });
     });
+
+    bindAutosizeTextarea(document.getElementById("resume-notes"), 36);
+    bindAutosizeTextarea(document.getElementById("job-description"), 36);
 
     document.getElementById("btn-submit").onclick = () => startWizard();
     loadResumeNotesHistory();
@@ -1151,6 +1281,7 @@
           const ta = document.getElementById("resume-notes");
           if (!ta || !full) return;
           ta.value = full.text || "";
+          autosizeTextarea(ta, 36);
           ta.focus();
           toast("已填入历史注释", "ok");
         });
@@ -1170,6 +1301,176 @@
       listEl.innerHTML = `<div class="notes-history-empty">历史加载失败：${escapeHtml(
         e.message || String(e)
       )}</div>`;
+    }
+  }
+
+  function parseQuestionCards(text) {
+    const raw = String(text || "").replace(/\r\n/g, "\n").trim();
+    if (!raw) return [{ body: "" }];
+    const parts = raw.split(/\n(?=\d+[\.、．]\s*)/);
+    const items = parts
+      .map((p) => ({
+        body: p.replace(/^\d+[\.、．]\s*/, "").replace(/\s+$/g, ""),
+      }))
+      .filter((it) => it.body.length > 0);
+    return items.length ? items : [{ body: "" }];
+  }
+
+  function serializeQuestionCards(items) {
+    return items
+      .map((it, i) => `${i + 1}. ${String(it.body || "").trim()}`)
+      .join("\n");
+  }
+
+  function parseQaCards(md) {
+    const raw = String(md || "").replace(/\r\n/g, "\n").trim();
+    if (!raw) return [{ body: "" }];
+    const parts = raw.split(/(?=^##\s*Q\d+)/m).map((p) => p.trim()).filter(Boolean);
+    const items = [];
+    for (const block of parts) {
+      if (!/^##\s*Q\d+/m.test(block)) continue;
+      // 去掉机器序号标题前缀，保留「话题：…」及问/答正文供用户编辑
+      const body = block.replace(/^##\s*Q\d+\s*[｜|]\s*/, "").trim();
+      items.push({ body });
+    }
+    return items.length ? items : [{ body: "" }];
+  }
+
+  function serializeQaCards(items) {
+    return items
+      .map((it, i) => {
+        let body = String(it.body || "").trim();
+        if (!body) body = "话题：待确认\n**问：**\n**答：**";
+        if (/^话题\s*[：:]/.test(body)) {
+          return `## Q${i + 1}｜${body}`;
+        }
+        if (/^##\s*话题\s*[：:]/.test(body)) {
+          return body.replace(/^##\s*/, `## Q${i + 1}｜`);
+        }
+        return `## Q${i + 1}｜话题：待确认\n${body}`;
+      })
+      .join("\n\n");
+  }
+
+  function showWizardAlert(message, title = "无法进入下一步") {
+    let backdrop = document.getElementById("wizard-alert-modal");
+    if (!backdrop) {
+      backdrop = document.createElement("div");
+      backdrop.id = "wizard-alert-modal";
+      backdrop.className = "modal-backdrop";
+      backdrop.hidden = true;
+      backdrop.innerHTML = `
+        <div class="modal-card" role="dialog" aria-labelledby="wizard-alert-title">
+          <h3 id="wizard-alert-title"></h3>
+          <p class="hint" id="wizard-alert-msg"></p>
+          <div class="modal-actions">
+            <button type="button" class="btn-primary" id="wizard-alert-ok">知道了</button>
+          </div>
+        </div>`;
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) backdrop.hidden = true;
+      });
+      backdrop.querySelector("#wizard-alert-ok").onclick = () => {
+        backdrop.hidden = true;
+      };
+    }
+    backdrop.querySelector("#wizard-alert-title").textContent = title;
+    backdrop.querySelector("#wizard-alert-msg").textContent = message;
+    backdrop.hidden = false;
+  }
+
+  function showWizardConfirm({ title, message, confirmText = "确认", onConfirm }) {
+    let backdrop = document.getElementById("wizard-confirm-modal");
+    if (!backdrop) {
+      backdrop = document.createElement("div");
+      backdrop.id = "wizard-confirm-modal";
+      backdrop.className = "modal-backdrop";
+      backdrop.hidden = true;
+      backdrop.innerHTML = `
+        <div class="modal-card" role="dialog" aria-labelledby="wizard-confirm-title">
+          <h3 id="wizard-confirm-title"></h3>
+          <p class="hint" id="wizard-confirm-msg"></p>
+          <div class="modal-actions">
+            <button type="button" class="btn-ghost" id="wizard-confirm-cancel">取消</button>
+            <button type="button" class="btn-danger" id="wizard-confirm-ok">确认</button>
+          </div>
+        </div>`;
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) backdrop.hidden = true;
+      });
+      backdrop.querySelector("#wizard-confirm-cancel").onclick = () => {
+        backdrop.hidden = true;
+      };
+    }
+    backdrop.querySelector("#wizard-confirm-title").textContent = title || "请确认";
+    backdrop.querySelector("#wizard-confirm-msg").textContent = message || "";
+    const ok = backdrop.querySelector("#wizard-confirm-ok");
+    ok.textContent = confirmText;
+    ok.onclick = () => {
+      backdrop.hidden = true;
+      if (typeof onConfirm === "function") onConfirm();
+    };
+    backdrop.hidden = false;
+  }
+
+  function autosizeTextarea(ta, minPx = 32) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.max(ta.scrollHeight, minPx)}px`;
+  }
+
+  function autosizeWizardTextarea(ta) {
+    autosizeTextarea(ta, 32);
+  }
+
+  function bindAutosizeTextarea(ta, minPx = 32) {
+    if (!ta) return;
+    const grow = () => autosizeTextarea(ta, minPx);
+    ta.addEventListener("input", grow);
+    // 初始按内容（含空）收成一行起
+    requestAnimationFrame(grow);
+  }
+
+  function bindWizardChrome(step, sid, getCurrentContent) {
+    const backBtn =
+      step === "questions" || step === "qa"
+        ? `<button type="button" class="btn-secondary" id="wizard-back">返回上一步</button>`
+        : "";
+    els.topbarActions.innerHTML = `
+      ${backBtn}
+      <button type="button" class="btn-ghost" id="wizard-exit">退出</button>
+    `;
+    document.getElementById("wizard-exit").onclick = () => {
+      showNewView();
+      loadSessions();
+      toast("已退出当前澄清流程，会话仍保留在侧边栏", "ok");
+    };
+    const back = document.getElementById("wizard-back");
+    if (back) {
+      back.onclick = async () => {
+        if (state.generating) return;
+        const content = typeof getCurrentContent === "function" ? getCurrentContent() : "";
+        back.disabled = true;
+        try {
+          const data = await api(`/sessions/${encodeURIComponent(sid)}/wizard/back`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ from_step: step, content }),
+          });
+          await loadSessions();
+          if (data.workflow_step === "transcript") {
+            renderWizardStep("transcript", data);
+          } else {
+            renderWizardStep("questions", data);
+          }
+          toast(data.message || "已返回上一步", "ok");
+        } catch (e) {
+          toast(e.message || "返回失败", "error");
+          back.disabled = false;
+        }
+      };
     }
   }
 
@@ -1200,14 +1501,119 @@
       nextLabel = "开始逐题分析";
     }
     els.topbarTitle.textContent = title;
-    els.topbarActions.innerHTML = "";
+
+    // 步骤1仍用大文本；步骤2/3改为一题一框
+    if (step === "transcript") {
+      els.workspace.innerHTML = `
+        <div class="panel">
+          <p class="wizard-stage-note">【${escapeHtml(stageNote)}】</p>
+          ${hint ? `<p class="lead" style="margin-top:0.5rem">${escapeHtml(hint)}</p>` : ""}
+          <div class="field-block">
+            <label for="wizard-editor">可编辑内容</label>
+            <textarea id="wizard-editor" rows="18">${escapeHtml(content)}</textarea>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn-primary" id="wizard-next">${escapeHtml(nextLabel)}</button>
+          </div>
+          <div class="progress-panel" id="progress-panel"><div id="progress-label"></div></div>
+        </div>
+      `;
+      bindWizardChrome(step, sid, () => document.getElementById("wizard-editor")?.value || "");
+      document.getElementById("wizard-next").onclick = () => {
+        const text = document.getElementById("wizard-editor")?.value || "";
+        confirmTranscript(sid, text);
+      };
+      return;
+    }
+
+    let items =
+      step === "questions" ? parseQuestionCards(content) : parseQaCards(content);
+    if (!items.length) items = [{ body: "" }];
+
+    const numLabel = (i) => (step === "questions" ? `${i + 1}` : `Q${i + 1}`);
+
+    const syncBodiesFromDom = () => {
+      document.querySelectorAll(".wizard-card-body").forEach((ta) => {
+        const idx = Number(ta.dataset.body);
+        if (!Number.isNaN(idx) && items[idx]) items[idx].body = ta.value;
+      });
+    };
+
+    const collectSerialized = () => {
+      syncBodiesFromDom();
+      return step === "questions"
+        ? serializeQuestionCards(items)
+        : serializeQaCards(items);
+    };
+
+    const paintCards = () => {
+      const list = document.getElementById("wizard-card-list");
+      if (!list) return;
+      list.innerHTML = items
+        .map((it, i) => {
+          return `
+          <div class="wizard-card" data-index="${i}">
+            <span class="wizard-card-num" aria-hidden="true">${numLabel(i)}</span>
+            <textarea class="wizard-card-body" data-body="${i}" rows="1" placeholder="${
+              step === "questions"
+                ? "编辑问题内容（可含背景说明）"
+                : "编辑本问答：话题 / 问 / 答（序号由系统自动生成）"
+            }">${escapeHtml(it.body || "")}</textarea>
+            <button type="button" class="btn-ghost wizard-card-del" data-del="${i}" title="删除此题">删除</button>
+            <div class="wizard-card-add-zone" title="在下方添加一题">
+              <button type="button" class="wizard-card-add" data-add-after="${i}" aria-label="在下方添加一题">+</button>
+            </div>
+          </div>`;
+        })
+        .join("");
+
+      list.querySelectorAll(".wizard-card-body").forEach((ta) => {
+        autosizeWizardTextarea(ta);
+        ta.addEventListener("input", () => {
+          const idx = Number(ta.dataset.body);
+          if (!Number.isNaN(idx) && items[idx]) items[idx].body = ta.value;
+          autosizeWizardTextarea(ta);
+        });
+      });
+      list.querySelectorAll("[data-del]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-del"));
+          if (Number.isNaN(idx)) return;
+          showWizardConfirm({
+            title: "确认删除？",
+            message: `将删除第 ${idx + 1} 题，删除后序号会自动重排。`,
+            confirmText: "删除",
+            onConfirm: () => {
+              syncBodiesFromDom();
+              items.splice(idx, 1);
+              if (!items.length) items = [{ body: "" }];
+              paintCards();
+            },
+          });
+        });
+      });
+      list.querySelectorAll("button.wizard-card-add").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          syncBodiesFromDom();
+          const idx = Number(btn.getAttribute("data-add-after"));
+          if (Number.isNaN(idx)) return;
+          items.splice(idx + 1, 0, { body: "" });
+          paintCards();
+          const nextTa = document.querySelector(`.wizard-card-body[data-body="${idx + 1}"]`);
+          nextTa?.focus();
+        });
+      });
+    };
+
     els.workspace.innerHTML = `
       <div class="panel">
         <p class="wizard-stage-note">【${escapeHtml(stageNote)}】</p>
         ${hint ? `<p class="lead" style="margin-top:0.5rem">${escapeHtml(hint)}</p>` : ""}
         <div class="field-block">
-          <label for="wizard-editor">可编辑内容</label>
-          <textarea id="wizard-editor" rows="18">${escapeHtml(content)}</textarea>
+          <label>${step === "questions" ? "问题列表（一题一框，序号自动排列）" : "问答对（一题一框，序号自动排列）"}</label>
+          <div id="wizard-card-list" class="wizard-card-list"></div>
         </div>
         <div class="form-actions">
           <button type="button" class="btn-primary" id="wizard-next">${escapeHtml(nextLabel)}</button>
@@ -1215,10 +1621,24 @@
         <div class="progress-panel" id="progress-panel"><div id="progress-label"></div></div>
       </div>
     `;
+    bindWizardChrome(step, sid, collectSerialized);
+    paintCards();
+
     document.getElementById("wizard-next").onclick = () => {
-      const text = document.getElementById("wizard-editor")?.value || "";
-      if (step === "transcript") confirmTranscript(sid, text);
-      else if (step === "questions") confirmQuestions(sid, text);
+      syncBodiesFromDom();
+      const emptyIndexes = [];
+      items.forEach((it, i) => {
+        if (!String(it.body || "").trim()) emptyIndexes.push(i + 1);
+      });
+      if (!items.length || emptyIndexes.length) {
+        const detail = emptyIndexes.length
+          ? `第 ${emptyIndexes.join("、")} 题内容为空。请补齐内容，或删除空框后再继续。`
+          : "当前没有题目，请至少添加一题并填写内容。";
+        showWizardAlert(detail);
+        return;
+      }
+      const text = collectSerialized();
+      if (step === "questions") confirmQuestions(sid, text);
       else startAnalyze(sid, text);
     };
   }
@@ -1304,7 +1724,10 @@
       stopStageTimer();
       await loadSessions();
       renderWizardStep("questions", data);
-      toast("问题澄清完成，请核对", "ok");
+      toast(
+        data.skipped_llm ? "转写未修改，已恢复上次问题列表" : "问题澄清完成，请核对",
+        "ok"
+      );
     } catch (e) {
       stopStageTimer();
       toast(e.message, "error");
@@ -1337,7 +1760,10 @@
       stopStageTimer();
       await loadSessions();
       renderWizardStep("qa", data);
-      toast("问答对已生成，请核对", "ok");
+      toast(
+        data.skipped_llm ? "问题未修改，已恢复上次问答对" : "问答对已生成，请核对",
+        "ok"
+      );
     } catch (e) {
       stopStageTimer();
       toast(e.message, "error");
@@ -1368,6 +1794,9 @@
       totalCount: 0,
       reviewMd: "",
       jd: state.detail?.job_description || "",
+      resumeNotes: state.detail?.resume_notes || "",
+      resumeFilename: state.detail?.meta?.resume_filename || "",
+      hasResume: !!state.detail?.meta?.has_resume,
       warnings: [],
       done: false,
       paused: false,
@@ -1379,6 +1808,9 @@
       state.live.title = detail.meta?.title || state.live.title;
       state.live.position = detail.meta?.position || state.live.position;
       state.live.jd = detail.job_description || "";
+      state.live.resumeNotes = detail.resume_notes || "";
+      state.live.resumeFilename = detail.meta?.resume_filename || "";
+      state.live.hasResume = !!detail.meta?.has_resume;
     } catch (_) {}
 
     state.tab = "per_qa";
@@ -1458,7 +1890,19 @@
   }
 
   function setupDrop(zone, input, nameEl, exts) {
-    if (!zone) return;
+    if (!zone || !input) return;
+    // 整框点击即选文件（已隐藏系统「选择文件」按钮）
+    zone.addEventListener("click", (e) => {
+      if (e.target === input) return;
+      e.preventDefault();
+      input.click();
+    });
+    zone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        input.click();
+      }
+    });
     ["dragenter", "dragover"].forEach((ev) => {
       zone.addEventListener(ev, (e) => {
         e.preventDefault();
@@ -1482,7 +1926,8 @@
       const dt = new DataTransfer();
       dt.items.add(file);
       input.files = dt.files;
-      nameEl.textContent = file.name;
+      if (nameEl) nameEl.textContent = file.name;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
 
@@ -1580,11 +2025,175 @@
     return null;
   }
 
+  // ---------- settings ----------
+
+  function emptyField() {
+    return { mode: "value", value: "", env_name: "" };
+  }
+
+  function normalizeStages(raw) {
+    const stages = {};
+    SETTINGS_STAGES.forEach(({ id }) => {
+      const src = (raw && raw[id]) || {};
+      stages[id] = {};
+      SETTINGS_FIELDS.forEach(({ id: fid }) => {
+        const f = src[fid] || emptyField();
+        stages[id][fid] = {
+          mode: f.mode === "env" ? "env" : "value",
+          value: f.value != null ? String(f.value) : "",
+          env_name: f.env_name != null ? String(f.env_name) : "",
+        };
+      });
+    });
+    return stages;
+  }
+
+  function renderSettingsField(stageId, field, data) {
+    const mode = data.mode === "env" ? "env" : "value";
+    const inputId = `set-${stageId}-${field.id}`;
+    const isSecret = field.kind === "secret" && mode === "value";
+    let inputHtml;
+    if (mode === "env") {
+      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="env_name" placeholder="环境变量名，如 interview" value="${escapeHtml(data.env_name)}" autocomplete="off" />`;
+    } else if (isSecret) {
+      inputHtml = `
+        <div class="settings-key-row">
+          <input type="password" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="value" placeholder="粘贴 API Key" value="${escapeHtml(data.value)}" autocomplete="off" />
+          <button type="button" class="settings-key-toggle" data-toggle-for="${inputId}" aria-label="显示或隐藏密钥">显示</button>
+        </div>`;
+    } else {
+      const ph = field.optional ? "留空则用内置默认" : "";
+      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="value" placeholder="${ph}" value="${escapeHtml(data.value)}" autocomplete="off" />`;
+    }
+    return `
+      <div class="settings-field" data-stage="${stageId}" data-field="${field.id}">
+        <div class="settings-field-label">
+          <span>${escapeHtml(field.label)}</span>
+          <div class="settings-mode" role="group" aria-label="配置方式">
+            <button type="button" class="${mode === "value" ? "active" : ""}" data-mode-set="value" data-stage="${stageId}" data-field="${field.id}">手填</button>
+            <button type="button" class="${mode === "env" ? "active" : ""}" data-mode-set="env" data-stage="${stageId}" data-field="${field.id}">变量名</button>
+          </div>
+        </div>
+        ${inputHtml}
+      </div>`;
+  }
+
+  function collectSettingsFromDom() {
+    const stages = normalizeStages(state._settingsDraft || {});
+    SETTINGS_STAGES.forEach(({ id: stageId }) => {
+      SETTINGS_FIELDS.forEach(({ id: fieldId }) => {
+        const wrap = els.workspace.querySelector(
+          `.settings-field[data-stage="${stageId}"][data-field="${fieldId}"]`
+        );
+        if (!wrap) return;
+        const modeBtn = wrap.querySelector(".settings-mode button.active");
+        const mode = modeBtn?.getAttribute("data-mode-set") === "env" ? "env" : "value";
+        const valueEl = wrap.querySelector('[data-part="value"]');
+        const envEl = wrap.querySelector('[data-part="env_name"]');
+        const prev = stages[stageId][fieldId];
+        stages[stageId][fieldId] = {
+          mode,
+          value: valueEl ? valueEl.value : prev.value,
+          env_name: envEl ? envEl.value.trim() : prev.env_name,
+        };
+      });
+    });
+    state._settingsDraft = stages;
+    return { stages };
+  }
+
+  function bindSettingsInteractions() {
+    els.workspace.querySelectorAll("[data-mode-set]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const stageId = btn.getAttribute("data-stage");
+        const fieldId = btn.getAttribute("data-field");
+        const mode = btn.getAttribute("data-mode-set");
+        const snap = collectSettingsFromDom();
+        snap.stages[stageId][fieldId].mode = mode === "env" ? "env" : "value";
+        paintSettingsForm(snap.stages, state._settingsPath || "");
+      });
+    });
+    els.workspace.querySelectorAll(".settings-key-toggle").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-toggle-for");
+        const input = id ? document.getElementById(id) : null;
+        if (!input) return;
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        btn.textContent = show ? "隐藏" : "显示";
+      });
+    });
+    document.getElementById("btn-settings-save")?.addEventListener("click", async () => {
+      const payload = collectSettingsFromDom();
+      const saveBtn = document.getElementById("btn-settings-save");
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const data = await api("/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        state._settingsPath = data.path || state._settingsPath;
+        toast("设置已保存，立即生效", "ok");
+        paintSettingsForm(normalizeStages(data.stages), data.path || "");
+      } catch (e) {
+        toast(e.message || "保存失败", "error");
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    });
+    document.getElementById("btn-settings-back")?.addEventListener("click", () => {
+      showNewView();
+    });
+  }
+
+  function paintSettingsForm(stages, path) {
+    state._settingsPath = path || "";
+    state._settingsDraft = stages;
+    els.topbarTitle.textContent = "设置";
+    els.topbarActions.innerHTML = "";
+    const stageHtml = SETTINGS_STAGES.map(({ id, label }) => {
+      const fields = SETTINGS_FIELDS.map((f) =>
+        renderSettingsField(id, f, stages[id][f.id])
+      ).join("");
+      return `<section class="settings-stage"><h3>${escapeHtml(label)}</h3>${fields}</section>`;
+    }).join("");
+    els.workspace.innerHTML = `
+      <div class="panel settings-page">
+        <p class="settings-intro">按环节配置大模型连接信息。每个字段可选手填明文，或填写环境变量名由软件读取。保存后立即生效，无需重启。</p>
+        ${path ? `<p class="settings-path">配置文件：${escapeHtml(path)}</p>` : ""}
+        ${stageHtml}
+        <div class="settings-actions">
+          <button type="button" class="btn-primary" id="btn-settings-save">保存</button>
+          <button type="button" class="btn-ghost" id="btn-settings-back">返回</button>
+        </div>
+        <p class="settings-hint">可选字段留空时使用内置默认。密钥仅保存在本机 config/settings.json，请勿把含 Key 的配置发给他人。</p>
+      </div>`;
+    bindSettingsInteractions();
+  }
+
+  async function showSettingsView() {
+    els.workspace.innerHTML = `<div class="panel empty-state">加载设置…</div>`;
+    els.topbarTitle.textContent = "设置";
+    els.topbarActions.innerHTML = "";
+    closeSidebarOnMobile();
+    try {
+      const data = await api("/settings");
+      paintSettingsForm(normalizeStages(data.stages), data.path || "");
+    } catch (e) {
+      els.workspace.innerHTML = `<div class="panel empty-state">无法加载设置：${escapeHtml(e.message || String(e))}</div>`;
+      toast(e.message || "无法加载设置", "error");
+    }
+  }
+
   // ---------- boot ----------
 
   els.btnNew.addEventListener("click", () => {
     showNewView();
     closeSidebarOnMobile();
+  });
+  els.btnSettings?.addEventListener("click", () => {
+    showSettingsView();
   });
   els.btnToggle?.addEventListener("click", () => {
     els.sidebar.classList.toggle("open");
@@ -1637,8 +2246,14 @@
 
     positionEl.value = E2E_DEFAULT.position;
     if (titleEl) titleEl.value = E2E_DEFAULT.title;
-    if (notesEl) notesEl.value = E2E_DEFAULT.resumeNotes;
-    if (jdEl) jdEl.value = "";
+    if (notesEl) {
+      notesEl.value = E2E_DEFAULT.resumeNotes;
+      autosizeTextarea(notesEl, 36);
+    }
+    if (jdEl) {
+      jdEl.value = "";
+      autosizeTextarea(jdEl, 36);
+    }
 
     await assignFileInput(
       dialogueInput,

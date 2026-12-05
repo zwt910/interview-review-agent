@@ -389,6 +389,18 @@ class SessionStore:
 
         artifact_names = sorted(p.name for p in art.glob("*") if p.is_file()) if art.exists() else []
 
+        # 用磁盘上的简历原文件校正元数据，便于前端页内预览判断格式
+        try:
+            resume_path, resume_name = self.get_resume_upload(session_id)
+            disk_ext = resume_path.suffix.lower()
+            name = meta.resume_filename or resume_name or f"resume{disk_ext}"
+            if not Path(name).suffix and disk_ext:
+                name = f"{name}{disk_ext}"
+            meta = meta.model_copy(update={"has_resume": True, "resume_filename": name})
+        except FileNotFoundError:
+            if meta.has_resume:
+                meta = meta.model_copy(update={"has_resume": False})
+
         return SessionDetail(
             meta=meta,
             resume_summary=resume_summary,
@@ -414,6 +426,25 @@ class SessionStore:
         if not path.exists():
             raise FileNotFoundError(f"产物不存在: {name}")
         return path
+
+    def get_resume_upload(self, session_id: str) -> tuple[Path, str]:
+        """返回 (简历原文件路径, 下载文件名)。优先 uploads/resume.{pdf|docx}。"""
+        if not self.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        uploads = self.uploads_dir(session_id)
+        meta = self.get_meta(session_id)
+        for ext in (".pdf", ".docx"):
+            path = uploads / f"resume{ext}"
+            if path.is_file():
+                return path, meta.resume_filename or path.name
+        originals = sorted(
+            p for p in uploads.glob("original_resume_*") if p.is_file()
+        )
+        if originals:
+            path = originals[0]
+            stripped = path.name[len("original_resume_") :]
+            return path, meta.resume_filename or stripped or path.name
+        raise FileNotFoundError("未找到简历原文件")
 
     def delete(self, session_id: str) -> None:
         d = self.session_dir(session_id)
