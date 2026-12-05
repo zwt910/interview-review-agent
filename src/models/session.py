@@ -65,6 +65,7 @@ class SessionDetail(BaseModel):
     # 需求3 中间产物
     cleaned_transcript: str = ""
     clarified_questions: str = ""
+    free_ask_bank: list[dict] = Field(default_factory=list)
     artifact_names: list[str] = Field(default_factory=list)
 
 

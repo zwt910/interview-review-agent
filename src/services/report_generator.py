@@ -29,6 +29,13 @@ def _group_analyses_by_qa(
     return grouped
 
 
+def _ordered_qa_items(qa_items: list[QAItem]) -> list[QAItem]:
+    """本场真实题在前，自由设问按原列表顺序接在后。"""
+    interview = [q for q in qa_items if not q.is_free_ask]
+    free = [q for q in qa_items if q.is_free_ask]
+    return interview + free
+
+
 def _append_one_version_body(
     lines: list[str],
     *,
@@ -44,22 +51,41 @@ def _append_one_version_body(
             lines.append("")
 
     h = "####" if show_version_header else "###"
+    free = qa.is_free_ask
+
     if not a.success:
         lines.append(f"{h} 1. 问题考察点")
         lines.append("")
-        lines.append("_分析失败或未完成，以下为原文降级展示。_")
+        lines.append(f"_分析失败或未完成（{a.error or '无分析结果'}）_")
         lines.append("")
-        lines.append(f"{h} 2. 原文回答")
+        if free:
+            lines.append(f"{h} 2. 建议回答")
+            lines.append("")
+            lines.append("_无法生成_")
+            lines.append("")
+        else:
+            lines.append(f"{h} 2. 原文回答")
+            lines.append("")
+            lines.append(qa.answer or "_（空）_")
+            lines.append("")
+            lines.append(f"{h} 3. 原回答不妥之处")
+            lines.append("")
+            lines.append("_无法生成_")
+            lines.append("")
+            lines.append(f"{h} 4. 合理回答（改进示例）")
+            lines.append("")
+            lines.append("_无法生成_")
+            lines.append("")
+        return
+
+    if free:
+        lines.append(f"{h} 1. 问题考察点")
         lines.append("")
-        lines.append(qa.answer or "_（空）_")
+        lines.append(a.assessment_point or "_（空）_")
         lines.append("")
-        lines.append(f"{h} 3. 原回答不妥之处")
+        lines.append(f"{h} 2. 建议回答")
         lines.append("")
-        lines.append(f"_无法生成（{a.error or '无分析结果'}）_")
-        lines.append("")
-        lines.append(f"{h} 4. 合理回答（改进示例）")
-        lines.append("")
-        lines.append("_无法生成_")
+        lines.append(a.improved_answer or "_（空）_")
         lines.append("")
         return
 
@@ -98,9 +124,11 @@ def generate_review_markdown(
     extra_warnings: Optional[list[str]] = None,
 ) -> str:
     """组装最终复盘报告 markdown（支持每题多版本叠加）。"""
+    ordered = _ordered_qa_items(qa_items)
     by_qa = _group_analyses_by_qa(analyses)
-    topics = _topic_stats(qa_items)
+    topics = _topic_stats([q for q in ordered if not q.is_free_ask])
     topic_line = "、".join(f"{t}({n})" for t, n in topics[:8]) or "暂无"
+    free_count = sum(1 for q in ordered if q.is_free_ask)
 
     warnings = list(extra_warnings or [])
     if resume_summary is None:
@@ -110,7 +138,7 @@ def generate_review_markdown(
 
     # 失败题：按「该题最新版」是否失败计
     failed = 0
-    for qa in qa_items:
+    for qa in ordered:
         vers = by_qa.get(qa.id) or []
         if not vers:
             failed += 1
@@ -125,7 +153,9 @@ def generate_review_markdown(
     lines.append("")
     lines.append("## 汇总")
     lines.append("")
-    lines.append(f"- **总题数**：{len(qa_items)}")
+    lines.append(f"- **总题数**：{len(ordered)}")
+    if free_count:
+        lines.append(f"- **其中自由设问**：{free_count}")
     lines.append(f"- **推断岗位**：{position or '待确认'}")
     lines.append(f"- **高频问题类型**：{topic_line}")
     if failed:
@@ -138,17 +168,23 @@ def generate_review_markdown(
     lines.append("---")
     lines.append("")
 
-    for qa in qa_items:
+    for qa in ordered:
         vers = by_qa.get(qa.id) or []
         parent = f"（追问自 {qa.parent_id}）" if qa.parent_id else ""
-        lines.append(f"## {qa.id}｜话题：{qa.topic}{parent}")
+        if qa.is_free_ask:
+            lines.append(f"## {qa.id}｜自由设问{parent}")
+        else:
+            lines.append(f"## {qa.id}｜话题：{qa.topic or '未标注'}{parent}")
         lines.append("")
         lines.append(f"**问：** {qa.question}")
         lines.append("")
 
         if not vers:
             _append_one_version_body(
-                lines, a=AnalysisResult(qa_id=qa.id, success=False, error="无分析结果"), qa=qa, show_version_header=False
+                lines,
+                a=AnalysisResult(qa_id=qa.id, success=False, error="无分析结果"),
+                qa=qa,
+                show_version_header=False,
             )
             continue
 

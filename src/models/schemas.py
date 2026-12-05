@@ -65,7 +65,7 @@ class QAFlags(BaseModel):
 
 
 class QAItem(BaseModel):
-    """FR4 切分后的问答对。"""
+    """FR4 切分后的问答对；也可承载「自由设问」自拟题（无原答）。"""
 
     id: str
     parent_id: Optional[str] = None
@@ -73,6 +73,12 @@ class QAItem(BaseModel):
     question: str
     answer: str
     flags: QAFlags = Field(default_factory=QAFlags)
+    # interview = 本场真实题；free_ask = 用户自由设问（无原回答）
+    origin: str = "interview"
+
+    @property
+    def is_free_ask(self) -> bool:
+        return (self.origin or "interview") == "free_ask"
 
 
 class AnalysisResult(BaseModel):

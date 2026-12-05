@@ -6,6 +6,7 @@
 
 ### Added
 
+- **自由设问**：结果页 Tab 行右侧独立入口；本会话题库增删/生成；产出「考察点 + 建议回答」（无原答、无不妥之处）；并入逐题列表与长篇报告末尾；可修订建议回答（考察点不变）；复用 analysis 模型配置。
 - **Windows 绿色版桌面程序**：`run_desktop.py`（pywebview 独立窗口）+ `packaging/build_windows.ps1` 一键打 onedir 包（产物 `dist/InterviewReview/`）；对方无需安装 Python；关窗即停服务。
 - **应用内设置**：侧边栏底部「设置」；简历摘要 / 对话整理 / 逐题分析可分别配置 Base URL、API Key、模型名及可选温度/max_tokens；每字段可选手填或填环境变量名；保存写入 `config/settings.json` 并立即生效。
 - **补充信息查看**：结果页原「岗位 JD 查看」改为「补充信息查看」；按简历原文（PDF/DOCX 页内预览 + 下载）→ 岗位 JD → 简历注释 展示；新增 `GET /sessions/{id}/uploads/resume`。

@@ -35,6 +35,9 @@ PROMPT_FILES = {
     "qa_critique_improve": "qa_critique_improve.txt",
     "qa_critique_improve_with_jd": "qa_critique_improve_with_jd.txt",
     "qa_revise": "qa_revise.txt",
+    # 自由设问（自拟题：考察点 + 建议回答）
+    "free_ask_prepare": "free_ask_prepare.txt",
+    "free_ask_revise": "free_ask_revise.txt",
 }
 
 

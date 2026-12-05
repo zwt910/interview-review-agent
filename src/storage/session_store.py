@@ -41,6 +41,7 @@ ARTIFACT_FILES = {
     "qa_items.json",
     "analyses.json",
     "interview_review.md",
+    "free_ask_bank.json",
 }
 
 
@@ -190,6 +191,71 @@ class SessionStore:
             if x.get("success") and x.get("qa_id"):
                 ok.add(str(x["qa_id"]))
         return len(ok)
+
+    def load_qa_items(self, session_id: str) -> list[QAItem]:
+        path = self.artifacts_dir(session_id) / "qa_items.json"
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [QAItem.model_validate(x) for x in raw if isinstance(x, dict)]
+
+    def save_qa_items(self, session_id: str, items: list[QAItem]) -> None:
+        self.save_json_artifact(
+            session_id, "qa_items.json", [q.model_dump() for q in items]
+        )
+        meta = self.get_meta(session_id)
+        meta.qa_count = len(items)
+        meta.touch()
+        self._write_meta(meta)
+
+    def load_free_ask_bank(self, session_id: str) -> list[dict]:
+        path = self.artifacts_dir(session_id) / "free_ask_bank.json"
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return []
+        return raw if isinstance(raw, list) else []
+
+    def save_free_ask_bank(self, session_id: str, items: list[dict]) -> None:
+        self.save_json_artifact(session_id, "free_ask_bank.json", items)
+        meta = self.get_meta(session_id)
+        meta.touch()
+        self._write_meta(meta)
+
+    def clear_analyses_for_qa(self, session_id: str, qa_id: str) -> None:
+        items = [x for x in self._load_analyses_raw(session_id) if x.get("qa_id") != qa_id]
+        self.save_json_artifact(session_id, "analyses.json", items)
+        meta = self.get_meta(session_id)
+        meta.analysis_success_count = self._unique_success_qa_count(items)
+        meta.touch()
+        self._write_meta(meta)
+
+    def remove_qa_and_analyses(self, session_id: str, qa_id: str) -> None:
+        items = [q for q in self.load_qa_items(session_id) if q.id != qa_id]
+        self.save_qa_items(session_id, items)
+        self.clear_analyses_for_qa(session_id, qa_id)
+
+    def upsert_free_ask_qa(self, session_id: str, qa: QAItem) -> list[QAItem]:
+        items = self.load_qa_items(session_id)
+        found = False
+        out: list[QAItem] = []
+        for q in items:
+            if q.id == qa.id:
+                out.append(qa)
+                found = True
+            else:
+                out.append(q)
+        if not found:
+            out.append(qa)
+        self.save_qa_items(session_id, out)
+        return out
 
     def list_analyses(self, session_id: str) -> list[AnalysisResult]:
         return self._analyses_from_raw(self._load_analyses_raw(session_id))
@@ -381,6 +447,10 @@ class SessionStore:
 
         qa_raw = _read_json("qa_items.json") or []
         qa_items = [QAItem.model_validate(x) for x in qa_raw] if isinstance(qa_raw, list) else []
+        # 真实题在前，自由设问在后（与报告/逐题翻页一致）
+        qa_items = [q for q in qa_items if not q.is_free_ask] + [
+            q for q in qa_items if q.is_free_ask
+        ]
 
         an_raw = _read_json("analyses.json") or []
         analyses = (
@@ -401,6 +471,24 @@ class SessionStore:
             if meta.has_resume:
                 meta = meta.model_copy(update={"has_resume": False})
 
+        free_ask_bank_raw = _read_json("free_ask_bank.json")
+        if not isinstance(free_ask_bank_raw, list):
+            free_ask_bank_raw = []
+        analyzed_ids = {a.qa_id for a in analyses if a.success}
+        free_ask_bank = []
+        for x in free_ask_bank_raw:
+            if not isinstance(x, dict) or not x.get("id"):
+                continue
+            free_ask_bank.append(
+                {
+                    "id": x.get("id"),
+                    "question": x.get("question") or "",
+                    "created_at": x.get("created_at") or "",
+                    "has_analysis": str(x.get("id")) in analyzed_ids,
+                    "status": "ready" if str(x.get("id")) in analyzed_ids else "draft",
+                }
+            )
+
         return SessionDetail(
             meta=meta,
             resume_summary=resume_summary,
@@ -414,6 +502,7 @@ class SessionStore:
             resume_notes=_read_text("resume_notes.txt"),
             cleaned_transcript=_read_text("cleaned_transcript.txt"),
             clarified_questions=_read_text("clarified_questions.md"),
+            free_ask_bank=free_ask_bank,
             artifact_names=artifact_names,
         )
 

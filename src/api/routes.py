@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from config.llm_config import clear_config_caches, resolved_api_key
 from config.user_settings import apply_settings_payload, settings_public_dict
+from src.models.schemas import QAItem
 from src.models.session import SessionCreateResponse, SessionStatus
 from src.parsers.docx_parser import parse_docx
 from src.parsers.exceptions import ParseError
@@ -22,6 +25,7 @@ from src.pipeline.events import event_to_sse
 from src.pipeline.review_pipeline import InterviewReviewPipeline
 from src.pipeline.wizard import ParseWizard
 from src.services.context_compress import load_or_build_analysis_context
+from src.services.free_ask import prepare_free_ask, revise_free_ask
 from src.services.qa_analyzer import revise_one
 from src.services.report_generator import generate_review_markdown
 from src.storage.resume_notes_history import get_resume_notes_history_store
@@ -86,6 +90,14 @@ class WizardBackBody(BaseModel):
 class ReviseBody(BaseModel):
     feedback: str = Field(..., min_length=1, max_length=8000)
     base_version: int = Field(..., ge=1, description="当前查看的版本号")
+
+
+class FreeAskCreateBody(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
+
+
+class FreeAskUpdateBody(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
 
 
 @router.get("/settings")
@@ -204,16 +216,28 @@ async def revise_analysis(session_id: str, qa_id: str, body: ReviseBody):
             resume_notes=detail.resume_notes or "",
             position=detail.meta.position or "待确认",
         )
-        draft = await revise_one(
-            qa,
-            base_analysis=base,
-            user_feedback=feedback,
-            resume_summary=detail.resume_summary,
-            resume_summary_json=ctx.resume_json,
-            position=detail.meta.position or "待确认",
-            job_description=ctx.job_description,
-            resume_notes=ctx.resume_notes,
-        )
+        if qa.is_free_ask:
+            draft = await revise_free_ask(
+                qa,
+                base_analysis=base,
+                user_feedback=feedback,
+                resume_summary=detail.resume_summary,
+                resume_summary_json=ctx.resume_json,
+                position=detail.meta.position or "待确认",
+                job_description=ctx.job_description,
+                resume_notes=ctx.resume_notes,
+            )
+        else:
+            draft = await revise_one(
+                qa,
+                base_analysis=base,
+                user_feedback=feedback,
+                resume_summary=detail.resume_summary,
+                resume_summary_json=ctx.resume_json,
+                position=detail.meta.position or "待确认",
+                job_description=ctx.job_description,
+                resume_notes=ctx.resume_notes,
+            )
         saved = store.append_analysis_version(
             session_id,
             draft,
@@ -223,6 +247,8 @@ async def revise_analysis(session_id: str, qa_id: str, body: ReviseBody):
         review_md = _regenerate_review_md(session_id)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception(with_ctx("修订失败", session_id=session_id))
         raise HTTPException(status_code=500, detail=f"修订失败：{e}") from e
@@ -284,6 +310,198 @@ async def delete_analysis_version(session_id: str, qa_id: str, version: int):
         "versions": [a.model_dump() for a in versions],
         "latest_version": latest,
         "interview_review_md": review_md,
+    }
+
+
+def _bank_item_view(item: dict, *, has_analysis: bool) -> dict:
+    return {
+        "id": item.get("id"),
+        "question": item.get("question") or "",
+        "created_at": item.get("created_at") or "",
+        "status": "ready" if has_analysis else "draft",
+        "has_analysis": has_analysis,
+    }
+
+
+def _list_free_ask_views(store, session_id: str) -> list[dict]:
+    bank = store.load_free_ask_bank(session_id)
+    analyzed = {a.qa_id for a in store.list_analyses(session_id) if a.success}
+    return [
+        _bank_item_view(x, has_analysis=str(x.get("id")) in analyzed)
+        for x in bank
+        if isinstance(x, dict) and x.get("id")
+    ]
+
+
+@router.get("/sessions/{session_id}/free-ask")
+async def list_free_ask(session_id: str):
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"session_id": session_id, "items": _list_free_ask_views(store, session_id)}
+
+
+@router.post("/sessions/{session_id}/free-ask")
+async def create_free_ask(session_id: str, body: FreeAskCreateBody):
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    q = body.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="请填写自拟问题")
+    item = {
+        "id": f"fa_{uuid.uuid4().hex[:10]}",
+        "question": q,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    bank = store.load_free_ask_bank(session_id)
+    bank.append(item)
+    store.save_free_ask_bank(session_id, bank)
+    return {
+        "item": _bank_item_view(item, has_analysis=False),
+        "items": _list_free_ask_views(store, session_id),
+    }
+
+
+@router.patch("/sessions/{session_id}/free-ask/{item_id}")
+async def update_free_ask(session_id: str, item_id: str, body: FreeAskUpdateBody):
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    q = body.question.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="请填写自拟问题")
+    bank = store.load_free_ask_bank(session_id)
+    found = None
+    for x in bank:
+        if isinstance(x, dict) and x.get("id") == item_id:
+            x["question"] = q
+            found = x
+            break
+    if found is None:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    store.save_free_ask_bank(session_id, bank)
+    items = store.load_qa_items(session_id)
+    for qa in items:
+        if qa.id == item_id and qa.is_free_ask:
+            qa.question = q
+            store.save_qa_items(session_id, items)
+            break
+    analyzed = any(a.qa_id == item_id and a.success for a in store.list_analyses(session_id))
+    return {
+        "item": _bank_item_view(found, has_analysis=analyzed),
+        "items": _list_free_ask_views(store, session_id),
+        "needs_regen": analyzed,
+    }
+
+
+@router.delete("/sessions/{session_id}/free-ask/{item_id}")
+async def delete_free_ask(session_id: str, item_id: str):
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    bank = [
+        x
+        for x in store.load_free_ask_bank(session_id)
+        if not (isinstance(x, dict) and x.get("id") == item_id)
+    ]
+    store.save_free_ask_bank(session_id, bank)
+    store.remove_qa_and_analyses(session_id, item_id)
+    review_md = _regenerate_review_md(session_id)
+    detail = store.get_detail(session_id)
+    return {
+        "ok": True,
+        "items": _list_free_ask_views(store, session_id),
+        "qa_items": [q.model_dump() for q in detail.qa_items],
+        "analyses": [a.model_dump() for a in detail.analyses],
+        "interview_review_md": review_md,
+    }
+
+
+@router.post("/sessions/{session_id}/free-ask/{item_id}/generate")
+async def generate_free_ask(session_id: str, item_id: str):
+    """生成或重新分析自由设问（丢弃该题旧版本，写入新 V1）。"""
+    _require_api_key_configured()
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    set_session_id(session_id)
+
+    bank = store.load_free_ask_bank(session_id)
+    item = next((x for x in bank if isinstance(x, dict) and x.get("id") == item_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    question = (item.get("question") or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="请填写自拟问题")
+
+    detail = store.get_detail(session_id)
+    st = detail.meta.status.value if hasattr(detail.meta.status, "value") else str(detail.meta.status)
+    if st not in (
+        SessionStatus.COMPLETED.value,
+        SessionStatus.PAUSED.value,
+        SessionStatus.ANALYZING.value,
+    ):
+        if not (store.artifacts_dir(session_id) / "analysis_ctx_resume.json").exists() and not detail.analyses:
+            raise HTTPException(
+                status_code=409,
+                detail="请先完成本场逐题分析（或至少开始分析以建立上下文）后再使用自由设问",
+            )
+
+    qa = QAItem(
+        id=item_id,
+        topic="自由设问",
+        question=question,
+        answer="",
+        origin="free_ask",
+    )
+    store.upsert_free_ask_qa(session_id, qa)
+    store.clear_analyses_for_qa(session_id, item_id)
+
+    try:
+        ctx = load_or_build_analysis_context(
+            store,
+            session_id,
+            resume_summary=detail.resume_summary,
+            job_description=detail.job_description or "",
+            resume_notes=detail.resume_notes or "",
+            position=detail.meta.position or "待确认",
+        )
+        analysis = await prepare_free_ask(
+            qa,
+            position=detail.meta.position or "待确认",
+            resume_summary=detail.resume_summary,
+            resume_summary_json=ctx.resume_json,
+            job_description=ctx.job_description,
+            resume_notes=ctx.resume_notes,
+        )
+        store.append_analysis(session_id, analysis)
+        review_md = _regenerate_review_md(session_id)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        logger.exception(with_ctx("自由设问生成失败", session_id=session_id))
+        raise HTTPException(status_code=500, detail=f"生成失败：{e}") from e
+
+    fresh = store.get_detail(session_id)
+    warnings = list(fresh.meta.warnings or [])
+    if fresh.resume_summary is None:
+        tip = "无简历参照，建议回答可能受限"
+        if tip not in warnings:
+            warnings.append(tip)
+
+    return {
+        "session_id": session_id,
+        "item": _bank_item_view(item, has_analysis=True),
+        "items": _list_free_ask_views(store, session_id),
+        "qa": qa.model_dump(),
+        "analysis": analysis.model_dump(),
+        "qa_items": [q.model_dump() for q in fresh.qa_items],
+        "analyses": [a.model_dump() for a in fresh.analyses],
+        "interview_review_md": review_md,
+        "warnings": warnings,
     }
 
 

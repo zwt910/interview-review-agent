@@ -176,8 +176,27 @@
     els.sidebar.classList.remove("open");
   }
 
+  function isFreeAskQa(qa) {
+    return (qa?.origin || "interview") === "free_ask";
+  }
+
   function analysisToMarkdown(a, qa) {
     if (!a) return "_尚未生成_";
+    if (isFreeAskQa(qa)) {
+      return [
+        `## ${qa?.id || a.qa_id || ""}｜自由设问`,
+        "",
+        `**问：** ${qa?.question || ""}`,
+        "",
+        "### 1. 问题考察点",
+        "",
+        a.assessment_point || "_（空）_",
+        "",
+        "### 2. 建议回答",
+        "",
+        a.improved_answer || "_（空）_",
+      ].join("\n");
+    }
     if (a.raw_markdown && (a.assessment_point || a.improved_answer || (a.issues && a.issues.length))) {
       // prefer structured
     }
@@ -408,6 +427,7 @@
         hasResume: !!state.live.hasResume,
         resumeExt: fileExt(state.live.resumeFilename || ""),
         warnings: state.live.warnings || [],
+        freeAskBank: state.live.freeAskBank || [],
         analyzing: !state.live.done,
         paused,
       };
@@ -435,6 +455,7 @@
       hasResume: !!m.has_resume,
       resumeExt: fileExt(resumeFilename),
       warnings: m.warnings || [],
+      freeAskBank: d.free_ask_bank || [],
       analyzing,
       paused: m.status === "paused",
     };
@@ -469,6 +490,8 @@
       body = renderPerQaBody(vm);
     } else if (state.tab === "report") {
       body = `<div class="markdown-body">${renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_")}</div>`;
+    } else if (state.tab === "free_ask") {
+      body = renderFreeAskPanel(vm);
     } else if (state.tab === "extras") {
       body = renderExtrasBody(vm);
     } else {
@@ -504,12 +527,15 @@
           ${badge}
         </div>
         ${warnHtml}
-        <div class="tabs">
-          <button type="button" class="tab ${state.tab === "per_qa" ? "active" : ""}" data-tab="per_qa">逐题分析</button>
-          <button type="button" class="tab ${state.tab === "report" ? "active" : ""}" data-tab="report">长篇报告</button>
-          <button type="button" class="tab ${state.tab === "extras" || state.tab === "jd" ? "active" : ""}" data-tab="extras">补充信息查看</button>
+        <div class="tabs-row">
+          <div class="tabs">
+            <button type="button" class="tab ${state.tab === "per_qa" ? "active" : ""}" data-tab="per_qa">逐题分析</button>
+            <button type="button" class="tab ${state.tab === "report" ? "active" : ""}" data-tab="report">长篇报告</button>
+            <button type="button" class="tab ${state.tab === "extras" || state.tab === "jd" ? "active" : ""}" data-tab="extras">补充信息查看</button>
+          </div>
+          <button type="button" class="btn-free-ask ${state.tab === "free_ask" ? "active" : ""}" id="btn-free-ask" title="自拟面试题并生成考察点与建议回答">自由设问</button>
         </div>
-        <div id="tab-body" class="tab-body ${state.tab === "per_qa" ? "tab-body-per-qa" : ""}">${body}</div>
+        <div id="tab-body" class="tab-body ${state.tab === "per_qa" ? "tab-body-per-qa" : ""} ${state.tab === "free_ask" ? "tab-body-free-ask" : ""}">${body}</div>
         ${pauseControls}
       </div>
     `;
@@ -530,9 +556,17 @@
         renderResultView();
       });
     });
+    document.getElementById("btn-free-ask")?.addEventListener("click", () => {
+      state.tab = "free_ask";
+      renderResultView();
+    });
 
     if (state.tab === "extras" || state.tab === "jd") {
       requestAnimationFrame(() => mountExtrasPreview());
+    }
+
+    if (state.tab === "free_ask") {
+      requestAnimationFrame(() => bindFreeAskPanel(vm));
     }
 
     if (state.tab === "per_qa") {
@@ -901,6 +935,217 @@
     }
   }
 
+  function applySessionPayload(data) {
+    if (!data) return;
+    if (data.qa_items) {
+      if (state.detail) state.detail.qa_items = data.qa_items;
+      if (state.live) state.live.qaItems = data.qa_items;
+    }
+    if (data.analyses) {
+      if (state.detail) state.detail.analyses = data.analyses;
+      if (state.live) {
+        state.live.analyses = data.analyses;
+        state.live.completedCount = uniqueCompletedCount(data.analyses);
+        state.live.totalCount = (data.qa_items || state.live.qaItems || []).length;
+      }
+    }
+    if (data.interview_review_md != null) {
+      if (state.detail) state.detail.interview_review_md = data.interview_review_md;
+      if (state.live) state.live.reviewMd = data.interview_review_md;
+    }
+    if (data.items) {
+      if (state.detail) state.detail.free_ask_bank = data.items;
+      if (state.live) state.live.freeAskBank = data.items;
+    }
+    if (data.warnings && state.detail?.meta) {
+      state.detail.meta.warnings = data.warnings;
+    }
+  }
+
+  function renderFreeAskPanel(vm) {
+    const items = vm.freeAskBank || [];
+    const listHtml = items.length
+      ? items
+          .map((it) => {
+            const ready = !!it.has_analysis;
+            const preview = escapeHtml((it.question || "").slice(0, 80));
+            return `
+            <div class="free-ask-item" data-id="${escapeHtml(it.id)}">
+              <div class="free-ask-item-main">
+                <span class="chip free-ask-chip">${ready ? "已生成" : "草稿"}</span>
+                <textarea class="free-ask-q" rows="2" data-id="${escapeHtml(it.id)}">${escapeHtml(it.question || "")}</textarea>
+              </div>
+              <div class="free-ask-item-actions">
+                <button type="button" class="btn-secondary free-ask-gen" data-id="${escapeHtml(it.id)}">${ready ? "重新分析" : "生成"}</button>
+                ${
+                  ready
+                    ? `<button type="button" class="btn-ghost free-ask-jump" data-id="${escapeHtml(it.id)}">在逐题中查看</button>`
+                    : ""
+                }
+                <button type="button" class="btn-danger free-ask-del" data-id="${escapeHtml(it.id)}" title="删除">删除</button>
+              </div>
+            </div>`;
+          })
+          .join("")
+      : `<div class="empty-state">还没有自拟题。在下方输入面试官可能问的问题并添加。</div>`;
+
+    return `
+      <div class="free-ask-panel">
+        <p class="settings-intro">自拟面试题不会带「原回答 / 不妥之处」。生成后会出现在逐题分析与长篇报告末尾，并可修订建议回答。</p>
+        <div class="free-ask-list">${listHtml}</div>
+        <div class="free-ask-composer">
+          <textarea id="free-ask-new-q" rows="3" placeholder="输入一道面试官可能问的问题…"></textarea>
+          <div class="settings-actions">
+            <button type="button" class="btn-primary" id="free-ask-add">添加到题库</button>
+          </div>
+        </div>
+        <div class="progress-panel" id="free-ask-progress"><div id="free-ask-progress-label"></div></div>
+      </div>`;
+  }
+
+  async function refreshFreeAskBank(sid) {
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sid)}/free-ask`);
+      applySessionPayload({ items: data.items || [] });
+      return data.items || [];
+    } catch {
+      return null;
+    }
+  }
+
+  function bindFreeAskPanel(vm) {
+    const sid = vm.sessionId;
+    if (!sid) return;
+
+    // live 态可能尚未带题库：静默拉一次
+    if (!(vm.freeAskBank || []).length) {
+      refreshFreeAskBank(sid).then((items) => {
+        if (items && items.length) renderResultView();
+      });
+    }
+
+    const progress = document.getElementById("free-ask-progress");
+    const progressLabel = document.getElementById("free-ask-progress-label");
+
+    document.getElementById("free-ask-add")?.addEventListener("click", async () => {
+      const ta = document.getElementById("free-ask-new-q");
+      const q = (ta?.value || "").trim();
+      if (!q) {
+        toast("请填写自拟问题", "error");
+        return;
+      }
+      try {
+        const data = await api(`/sessions/${encodeURIComponent(sid)}/free-ask`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: q }),
+        });
+        applySessionPayload({ items: data.items });
+        if (ta) ta.value = "";
+        toast("已添加", "ok");
+        renderResultView();
+      } catch (e) {
+        toast(e.message || "添加失败", "error");
+      }
+    });
+
+    els.workspace.querySelectorAll(".free-ask-q").forEach((ta) => {
+      ta.addEventListener("change", async () => {
+        const id = ta.dataset.id;
+        const q = (ta.value || "").trim();
+        if (!id || !q) return;
+        try {
+          const data = await api(`/sessions/${encodeURIComponent(sid)}/free-ask/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ question: q }),
+          });
+          applySessionPayload({ items: data.items });
+          if (data.needs_regen) toast("题干已更新，请重新分析以刷新考察点与建议", "ok");
+        } catch (e) {
+          toast(e.message || "保存失败", "error");
+        }
+      });
+    });
+
+    els.workspace.querySelectorAll(".free-ask-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        if (!id || !confirm("删除该自拟题及其分析结果？")) return;
+        try {
+          const data = await api(`/sessions/${encodeURIComponent(sid)}/free-ask/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+          applySessionPayload(data);
+          toast("已删除", "ok");
+          renderResultView();
+        } catch (e) {
+          toast(e.message || "删除失败", "error");
+        }
+      });
+    });
+
+    els.workspace.querySelectorAll(".free-ask-jump").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        const byQa = groupAnalysesByQa(vm.analyses || []);
+        const ordered = (vm.qaItems || []).filter((q) => byQa[q.id]?.length);
+        const idx = ordered.findIndex((q) => q.id === id);
+        if (idx < 0) {
+          toast("尚未生成，无法跳转", "error");
+          return;
+        }
+        state.qaIndex = idx;
+        state.tab = "per_qa";
+        renderResultView();
+      });
+    });
+
+    els.workspace.querySelectorAll(".free-ask-gen").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        if (!id) return;
+        const ta = els.workspace.querySelector(`.free-ask-q[data-id="${CSS.escape(id)}"]`);
+        const q = (ta?.value || "").trim();
+        if (!q) {
+          toast("请填写自拟问题", "error");
+          return;
+        }
+        btn.disabled = true;
+        const started = Date.now();
+        if (progress) progress.classList.add("visible");
+        const tick = () => {
+          if (progressLabel) {
+            progressLabel.textContent = `正在生成自由设问…${Math.floor((Date.now() - started) / 1000)}s`;
+          }
+        };
+        tick();
+        const timer = setInterval(tick, 1000);
+        try {
+          // 先同步题干
+          await api(`/sessions/${encodeURIComponent(sid)}/free-ask/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ question: q }),
+          });
+          const data = await api(
+            `/sessions/${encodeURIComponent(sid)}/free-ask/${encodeURIComponent(id)}/generate`,
+            { method: "POST" }
+          );
+          applySessionPayload(data);
+          toast("已生成，可在逐题分析与报告中查看", "ok");
+          renderResultView();
+        } catch (e) {
+          toast(e.message || "生成失败", "error");
+        } finally {
+          clearInterval(timer);
+          if (progress) progress.classList.remove("visible");
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
   function renderPerQaBody(vm) {
     const completed = vm.completedCount || 0;
     if (!completed) {
@@ -941,6 +1186,7 @@
     const revisable = canReviseQa(vm);
     const multi = versions.length > 1;
 
+    const freeAsk = isFreeAskQa(cur.qa);
     const reviseBtn = revisable
       ? `<button type="button" class="version-chip revise-chip" id="btn-revise-qa">输入要求并修改</button>`
       : `<button type="button" class="version-chip revise-chip" id="btn-revise-qa" disabled title="分析完成或暂停后可修改">输入要求并修改</button>`;
@@ -965,12 +1211,19 @@
           </div>`
         : "";
 
-    // 把修改按钮挂到「4. 合理回答」标题同行
+    // 真实题：修改按钮挂到「4. 合理回答」；自由设问：挂到「2. 建议回答」
     let bodyHtml = renderMarkdown(md);
-    bodyHtml = bodyHtml.replace(
-      /(<h3[^>]*>\s*4\.\s*合理回答（改进示例）\s*<\/h3>)/,
-      `<div class="section-heading-row">$1${reviseBtn}</div>`
-    );
+    if (freeAsk) {
+      bodyHtml = bodyHtml.replace(
+        /(<h3[^>]*>\s*2\.\s*建议回答\s*<\/h3>)/,
+        `<div class="section-heading-row">$1${reviseBtn}</div>`
+      );
+    } else {
+      bodyHtml = bodyHtml.replace(
+        /(<h3[^>]*>\s*4\.\s*合理回答（改进示例）\s*<\/h3>)/,
+        `<div class="section-heading-row">$1${reviseBtn}</div>`
+      );
+    }
 
     const feedbackNote =
       curAnalysis?.user_feedback
@@ -1012,8 +1265,16 @@
       <div class="modal-backdrop" id="revise-modal" hidden>
         <div class="modal-card" role="dialog" aria-labelledby="revise-title">
           <h3 id="revise-title">按要求修改本分析结果</h3>
-          <p class="hint">说明你不满意之处或希望如何改写；将基于当前查看的 <strong>V${curVer}</strong> 重新生成。</p>
-          <textarea id="revise-feedback" rows="6" placeholder="例如：第4段改进回答请更突出用户侧指标，并缩短篇幅…"></textarea>
+          <p class="hint">${
+            freeAsk
+              ? `将保持考察点不变，只按你的要求重写建议回答；基于当前 <strong>V${curVer}</strong>。`
+              : `说明你不满意之处或希望如何改写；将基于当前查看的 <strong>V${curVer}</strong> 重新生成。`
+          }</p>
+          <textarea id="revise-feedback" rows="6" placeholder="${
+            freeAsk
+              ? "例如：建议回答请更突出量化结果，并控制在两分钟口述篇幅…"
+              : "例如：第4段改进回答请更突出用户侧指标，并缩短篇幅…"
+          }"></textarea>
           <div class="modal-actions">
             <button type="button" class="btn-ghost" id="revise-cancel">取消</button>
             <button type="button" class="btn-primary" id="revise-submit">按要求重新生成</button>
