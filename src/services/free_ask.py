@@ -22,20 +22,42 @@ from src.utils.request_context import with_ctx
 logger = logging.getLogger(__name__)
 
 _SECTION_RE = re.compile(
-    r"###\s*([1-2])[\.、．]?\s*(?P<title>[^\n]*)\n(?P<body>[\s\S]*?)(?=\n###\s*[1-2][\.、．]?|\Z)"
+    r"###\s*([0-2])[\.、．]?\s*(?P<title>[^\n]*)\n(?P<body>[\s\S]*?)(?=\n###\s*[0-2][\.、．]?|\Z)"
 )
+_F_ID_RE = re.compile(r"^F(\d+)$", re.IGNORECASE)
 
 _JD_FUSE = 2200
 _NOTES_FUSE = 1400
 
 
+def free_ask_heading(qa: Optional[QAItem] = None, *, qa_id: str = "") -> str:
+    """结果页/报告标题：## F1｜自由设问｜话题：xxx"""
+    qid = (qa.id if qa else "") or qa_id or ""
+    topic = ((qa.topic if qa else "") or "").strip() or "未标注"
+    return f"## {qid}｜自由设问｜话题：{topic}"
+
+
+def next_free_ask_id(existing_ids: list[str]) -> str:
+    """本场按加入顺序 F1、F2…；删除不重排；忽略旧 fa_*。"""
+    max_n = 0
+    for raw in existing_ids:
+        m = _F_ID_RE.match((raw or "").strip())
+        if m:
+            max_n = max(max_n, int(m.group(1)))
+    return f"F{max_n + 1}"
+
+
+def is_legacy_free_ask_id(item_id: str) -> bool:
+    """非 F数字 编号（如旧 fa_*）视为需迁移。"""
+    return not bool(_F_ID_RE.match((item_id or "").strip()))
+
+
 def free_ask_to_markdown(a: AnalysisResult, qa: Optional[QAItem] = None) -> str:
     """两段展示：考察点 + 建议回答。"""
-    qid = (qa.id if qa else None) or a.qa_id or ""
     question = (qa.question if qa else "") or ""
     return "\n".join(
         [
-            f"## {qid}｜自由设问",
+            free_ask_heading(qa, qa_id=a.qa_id or ""),
             "",
             f"**问：** {question}",
             "",
@@ -50,16 +72,31 @@ def free_ask_to_markdown(a: AnalysisResult, qa: Optional[QAItem] = None) -> str:
     )
 
 
-def _parse_two_sections(raw: str) -> tuple[str, str]:
+def _parse_prepare_sections(raw: str) -> tuple[str, str, str]:
+    """返回 (topic, assessment, suggested)。"""
     sections: dict[str, str] = {}
     for m in _SECTION_RE.finditer(raw or ""):
         sections[m.group(1)] = m.group("body").strip()
+    topic = sections.get("0") or ""
+    # 兼容模型写成「### 话题」无编号
+    if not topic:
+        m = re.search(
+            r"###\s*话题\s*\n(?P<body>[\s\S]*?)(?=\n###|\Z)",
+            raw or "",
+        )
+        if m:
+            topic = m.group("body").strip()
+    topic = re.sub(r"\s+", "", topic or "")[:20] or "未标注"
     assessment = sections.get("1") or _extract_section_body(raw, "1")
     suggested = sections.get("2") or _extract_section_body(raw, "2")
-    # 若模型把建议回答标成别的标题，兜底：全文去掉考察点段
     if not suggested and assessment and raw:
         suggested = (raw or "").replace(assessment, "").strip()
-    return (assessment or "").strip(), (suggested or "").strip()
+    return topic, (assessment or "").strip(), (suggested or "").strip()
+
+
+def _parse_two_sections(raw: str) -> tuple[str, str]:
+    _, assessment, suggested = _parse_prepare_sections(raw)
+    return assessment, suggested
 
 
 async def prepare_free_ask(
@@ -71,8 +108,8 @@ async def prepare_free_ask(
     resume_notes: str = "",
     resume_summary: Optional[ResumeSummary] = None,
     client: Optional[LLMClient] = None,
-) -> AnalysisResult:
-    """生成自由设问两段分析。"""
+) -> tuple[AnalysisResult, str]:
+    """生成自由设问两段分析。返回 (分析结果, 话题大类)。"""
     question = (qa.question or "").strip()
     if not question:
         raise ValueError("自拟问题不能为空")
@@ -110,15 +147,16 @@ async def prepare_free_ask(
     )
     raw = await llm.achat(
         prompt,
-        system="你是面试准备助手，只输出「问题考察点」与「建议回答」两段 markdown。",
+        system="你是面试准备助手，只输出「话题」「问题考察点」与「建议回答」三段 markdown。",
         max_tokens=max_tokens,
     )
-    assessment, suggested = _parse_two_sections(raw or "")
+    topic, assessment, suggested = _parse_prepare_sections(raw or "")
     if not assessment:
         raise ValueError("未能解析出问题考察点")
     if not suggested:
         raise ValueError("未能解析出建议回答")
 
+    qa_for_md = qa.model_copy(update={"topic": topic})
     md = free_ask_to_markdown(
         AnalysisResult(
             qa_id=qa.id,
@@ -129,9 +167,9 @@ async def prepare_free_ask(
             position=pos,
             success=True,
         ),
-        qa,
+        qa_for_md,
     )
-    return AnalysisResult(
+    result = AnalysisResult(
         qa_id=qa.id,
         assessment_point=assessment,
         original_answer="",
@@ -145,6 +183,7 @@ async def prepare_free_ask(
         version=1,
         created_at=datetime.now().isoformat(timespec="seconds"),
     )
+    return result, topic
 
 
 async def revise_free_ask(

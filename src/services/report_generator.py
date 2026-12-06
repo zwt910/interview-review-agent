@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Optional
 
 from src.models.schemas import AnalysisResult, QAItem, ResumeSummary
+from src.services.free_followup import ordered_forest
 
 
 def _topic_stats(qa_items: list[QAItem]) -> list[tuple[str, int]]:
@@ -30,10 +31,8 @@ def _group_analyses_by_qa(
 
 
 def _ordered_qa_items(qa_items: list[QAItem]) -> list[QAItem]:
-    """本场真实题在前，自由设问按原列表顺序接在后。"""
-    interview = [q for q in qa_items if not q.is_free_ask]
-    free = [q for q in qa_items if q.is_free_ask]
-    return interview + free
+    """真实题根森林在前，自由设问根森林在后（含子树先序）。"""
+    return ordered_forest(qa_items)
 
 
 def _append_one_version_body(
@@ -51,14 +50,14 @@ def _append_one_version_body(
             lines.append("")
 
     h = "####" if show_version_header else "###"
-    free = qa.is_free_ask
+    two_seg = qa.is_two_segment
 
     if not a.success:
         lines.append(f"{h} 1. 问题考察点")
         lines.append("")
         lines.append(f"_分析失败或未完成（{a.error or '无分析结果'}）_")
         lines.append("")
-        if free:
+        if two_seg:
             lines.append(f"{h} 2. 建议回答")
             lines.append("")
             lines.append("_无法生成_")
@@ -78,7 +77,7 @@ def _append_one_version_body(
             lines.append("")
         return
 
-    if free:
+    if two_seg:
         lines.append(f"{h} 1. 问题考察点")
         lines.append("")
         lines.append(a.assessment_point or "_（空）_")
@@ -126,9 +125,12 @@ def generate_review_markdown(
     """组装最终复盘报告 markdown（支持每题多版本叠加）。"""
     ordered = _ordered_qa_items(qa_items)
     by_qa = _group_analyses_by_qa(analyses)
-    topics = _topic_stats([q for q in ordered if not q.is_free_ask])
+    topics = _topic_stats(
+        [q for q in ordered if (q.origin or "interview") == "interview"]
+    )
     topic_line = "、".join(f"{t}({n})" for t, n in topics[:8]) or "暂无"
-    free_count = sum(1 for q in ordered if q.is_free_ask)
+    free_ask_count = sum(1 for q in ordered if q.is_free_ask)
+    followup_count = sum(1 for q in ordered if q.is_free_followup)
 
     warnings = list(extra_warnings or [])
     if resume_summary is None:
@@ -154,8 +156,10 @@ def generate_review_markdown(
     lines.append("## 汇总")
     lines.append("")
     lines.append(f"- **总题数**：{len(ordered)}")
-    if free_count:
-        lines.append(f"- **其中自由设问**：{free_count}")
+    if free_ask_count:
+        lines.append(f"- **其中自由设问**：{free_ask_count}")
+    if followup_count:
+        lines.append(f"- **其中自由追问**：{followup_count}")
     lines.append(f"- **推断岗位**：{position or '待确认'}")
     lines.append(f"- **高频问题类型**：{topic_line}")
     if failed:
@@ -171,8 +175,12 @@ def generate_review_markdown(
     for qa in ordered:
         vers = by_qa.get(qa.id) or []
         parent = f"（追问自 {qa.parent_id}）" if qa.parent_id else ""
-        if qa.is_free_ask:
-            lines.append(f"## {qa.id}｜自由设问{parent}")
+        if qa.is_free_followup:
+            topic = (qa.topic or "").strip() or "未标注"
+            lines.append(f"## {qa.id}｜自由追问｜话题：{topic}{parent}")
+        elif qa.is_free_ask:
+            topic = (qa.topic or "").strip() or "未标注"
+            lines.append(f"## {qa.id}｜自由设问｜话题：{topic}{parent}")
         else:
             lines.append(f"## {qa.id}｜话题：{qa.topic or '未标注'}{parent}")
         lines.append("")

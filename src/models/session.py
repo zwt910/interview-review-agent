@@ -8,7 +8,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from src.models.schemas import AnalysisResult, QAItem, ResumeSummary
+from src.models.schemas import AnalysisResult, PrepState, QAItem, ResumeSummary
 
 
 class SessionStatus(str, Enum):
@@ -29,6 +29,8 @@ class SessionMeta(BaseModel):
 
     session_id: str
     title: str
+    # review = 面试复盘；prep = 面试准备。旧会话缺省为复盘。
+    kind: str = "review"
     status: SessionStatus = SessionStatus.PENDING
     # 向导步骤：uploaded | transcript | questions | qa | analyzing | done
     workflow_step: str = "uploaded"
@@ -67,6 +69,7 @@ class SessionDetail(BaseModel):
     clarified_questions: str = ""
     free_ask_bank: list[dict] = Field(default_factory=list)
     artifact_names: list[str] = Field(default_factory=list)
+    prep: Optional[PrepState] = None
 
 
 class SessionCreateResponse(BaseModel):
@@ -97,3 +100,14 @@ def default_session_title(
         if stem:
             return f"{stem} · {pos}"
     return f"面试复盘 · {pos} · {ts}"
+
+
+def default_prep_title(
+    *,
+    position: str = "待确认",
+    created_at: Optional[str] = None,
+) -> str:
+    """面试准备会话的默认标题。"""
+    ts = (created_at or datetime.now().isoformat(timespec="seconds"))[:16].replace("T", " ")
+    pos = (position or "待确认").strip()
+    return f"面试准备 · {pos} · {ts}"

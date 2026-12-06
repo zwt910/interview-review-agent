@@ -370,20 +370,84 @@ def analyze_qa_batch(
     )
 
 
-def _step2_reference_markdown(a: AnalysisResult) -> str:
-    """修订时仅把上一版第 3/4 段作为参考，考察点单独注入且保持不变。"""
-    issues = "\n".join(f"- {i}" for i in (a.issues or [])) or "_（无）_"
-    return "\n".join(
-        [
-            "### 3. 原回答不妥之处",
-            "",
-            issues,
-            "",
-            "### 4. 合理回答（改进示例）",
-            "",
-            a.improved_answer or "_（空）_",
-        ]
+def _parse_revise_improved_answer(raw: str) -> str:
+    """从修订模型输出中只取合理回答正文；不要把全文误当成其它段。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    sections: dict[str, str] = {}
+    for m in _SECTION_RE.finditer(text):
+        sections[m.group(1)] = m.group("body").strip()
+    if sections.get("4"):
+        return sections["4"]
+    # 无 ### 4 时：去掉偶发标题行，整段当作合理回答（修订约定只输出这一段）
+    stripped = re.sub(r"^###\s*4[\.、．]?[^\n]*\n+", "", text).strip()
+    if re.search(r"^###\s*[1-3]\b", stripped, re.M):
+        return ""
+    return stripped
+
+
+def _issues_look_corrupted(issues: list[str]) -> bool:
+    """修订失误时曾把「### 4. 合理回答」整段拆进 issues。"""
+    if not issues:
+        return False
+    first = (issues[0] or "").strip()
+    if first.startswith("###"):
+        return True
+    if "合理回答" in first and len(issues) >= 3:
+        # 首条像标题、后续像答文段落
+        return True
+    return False
+
+
+def _carry_forward_issues(
+    base: AnalysisResult,
+    *,
+    history: Optional[list[AnalysisResult]] = None,
+) -> list[str]:
+    """沿用基版不妥之处；若基版被污染则回退到更早的干净版本。"""
+    issues = list(base.issues or [])
+    if not _issues_look_corrupted(issues):
+        return issues
+    if history:
+        for a in sorted(history, key=lambda x: int(x.version or 1), reverse=True):
+            if int(a.version or 1) >= int(base.version or 1):
+                continue
+            cand = list(a.issues or [])
+            if cand and not _issues_look_corrupted(cand):
+                logger.warning(
+                    with_ctx(
+                        "基版不妥之处已污染，改用 V%s 的 issues qa_id=%s base_v=%s"
+                    ),
+                    a.version,
+                    base.qa_id,
+                    base.version,
+                )
+                return cand
+    logger.warning(
+        with_ctx("基版不妥之处疑似被合理回答污染且无更早干净版 qa_id=%s v=%s"),
+        base.qa_id,
+        base.version,
     )
+    return []
+
+
+def heal_analysis_issues_from_history(
+    target: AnalysisResult,
+    history: list[AnalysisResult],
+) -> AnalysisResult:
+    """若 target.issues 被合理回答污染，用历史干净 issues 修复并重装 raw_markdown。"""
+    if not _issues_look_corrupted(list(target.issues or [])):
+        return target
+    clean = _carry_forward_issues(target, history=history)
+    original = target.original_answer or ""
+    md = _assemble_analysis_markdown(
+        assessment=target.assessment_point or "",
+        original=original,
+        issues=clean,
+        improved=target.improved_answer or "",
+    )
+    return target.model_copy(update={"issues": clean, "raw_markdown": md})
 
 
 async def revise_one(
@@ -397,9 +461,11 @@ async def revise_one(
     resume_notes: str = "",
     resume_summary_json: Optional[str] = None,
     client: Optional[LLMClient] = None,
+    version_history: Optional[list[AnalysisResult]] = None,
 ) -> AnalysisResult:
-    """单题修订：沿用基版「问题考察点」，仅按用户要求重跑第二步（不妥+改进）。
+    """单题修订：沿用基版考察点与不妥之处；按用户要求只重写合理回答。
 
+    模型输入不含原文回答；含考察点与上一版合理回答。用户要求最高优先。
     job_description / resume_notes 建议传入会话级语义压缩 JSON；
     resume_summary_json 若提供则优先于 resume_summary。
     """
@@ -423,6 +489,7 @@ async def revise_one(
     )
 
     pos = position or "待确认"
+    previous_improved = (base_analysis.improved_answer or "").strip() or "_（空）_"
 
     prompt = render_prompt(
         "qa_revise",
@@ -431,16 +498,15 @@ async def revise_one(
         position=pos,
         job_description_block=jd_block,
         question=qa.question,
-        answer=qa.answer,
         base_version=str(base_analysis.version or 1),
         assessment_point=assessment,
-        previous_step2_markdown=_step2_reference_markdown(base_analysis),
+        previous_improved_answer=previous_improved,
         user_feedback=feedback,
     )
 
     logger.info(
         with_ctx(
-            "单题修订开始（仅重跑第二步） qa_id=%s base_version=%s feedback_chars=%s"
+            "单题修订开始（只重写合理回答） qa_id=%s base_version=%s feedback_chars=%s"
         ),
         qa.id,
         base_analysis.version or 1,
@@ -449,21 +515,16 @@ async def revise_one(
     try:
         raw = await llm.achat(
             prompt,
-            system="你是面试复盘分析助手，只输出「原回答不妥之处」与「合理回答」两段 markdown；不要改写考察点。",
+            system="你是面试复盘分析助手，只输出「合理回答」一段 markdown；不要改写考察点与不妥之处。",
             max_tokens=step2_max,
         )
-        sections: dict[str, str] = {}
-        for m in _SECTION_RE.finditer(raw or ""):
-            sections[m.group(1)] = m.group("body").strip()
-        issues_raw = sections.get("3") or _extract_section_body(raw, "3")
-        improved = sections.get("4") or _extract_section_body(raw, "4")
-        issues = _parse_issues_list(issues_raw)
-        if not issues and issues_raw.strip():
-            issues = [issues_raw.strip()]
+        improved = _parse_revise_improved_answer(raw or "")
         if not improved:
             raise ValueError("修订未能解析出改进回答")
 
+        # 展示用原文仍来自 QA；不妥之处必须沿用基版（勿把模型全文误解析进 issues）
         original = qa.answer or base_analysis.original_answer or ""
+        issues = _carry_forward_issues(base_analysis, history=version_history)
         md = _assemble_analysis_markdown(
             assessment=assessment,
             original=original,

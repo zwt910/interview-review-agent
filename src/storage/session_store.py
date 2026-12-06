@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from config.llm_config import PROJECT_ROOT, get_settings
-from src.models.schemas import AnalysisResult, PipelineResult, QAItem, ResumeSummary
+from src.models.schemas import AnalysisResult, PipelineResult, PrepState, QAItem, ResumeSummary
 from src.models.session import (
     SessionDetail,
     SessionMeta,
@@ -42,6 +42,7 @@ ARTIFACT_FILES = {
     "analyses.json",
     "interview_review.md",
     "free_ask_bank.json",
+    "prep_state.json",
 }
 
 
@@ -75,6 +76,7 @@ class SessionStore:
         has_job_description: bool = False,
         has_resume_notes: bool = False,
         session_id: Optional[str] = None,
+        kind: str = "review",
     ) -> SessionMeta:
         sid = session_id or uuid.uuid4().hex[:12]
         if self.exists(sid):
@@ -85,10 +87,12 @@ class SessionStore:
         self.artifacts_dir(sid).mkdir(parents=True, exist_ok=True)
         self.uploads_dir(sid).mkdir(parents=True, exist_ok=True)
 
+        session_kind = kind if kind in ("review", "prep") else "review"
         meta = SessionMeta(
             session_id=sid,
             title=title
             or default_session_title(position=position, dialogue_filename=dialogue_filename),
+            kind=session_kind,
             status=SessionStatus.PENDING,
             position=position or "待确认",
             has_resume=bool(resume_filename),
@@ -257,6 +261,14 @@ class SessionStore:
         self.save_qa_items(session_id, out)
         return out
 
+    def insert_qa_at(self, session_id: str, qa: QAItem, index: int) -> list[QAItem]:
+        items = self.load_qa_items(session_id)
+        items = [q for q in items if q.id != qa.id]
+        index = max(0, min(index, len(items)))
+        items.insert(index, qa)
+        self.save_qa_items(session_id, items)
+        return items
+
     def list_analyses(self, session_id: str) -> list[AnalysisResult]:
         return self._analyses_from_raw(self._load_analyses_raw(session_id))
 
@@ -284,6 +296,31 @@ class SessionStore:
         meta.touch()
         self._write_meta(meta)
         return self._analyses_from_raw(items)
+
+    def replace_analysis_version(
+        self,
+        session_id: str,
+        analysis: AnalysisResult,
+    ) -> AnalysisResult:
+        """按 qa_id + version 覆盖写入（用于修复污染字段）。"""
+        items = self._load_analyses_raw(session_id)
+        qa_id = analysis.qa_id
+        ver = int(analysis.version or 1)
+        payload = analysis.model_dump()
+        found = False
+        for i, x in enumerate(items):
+            if x.get("qa_id") == qa_id and int(x.get("version") or 1) == ver:
+                items[i] = payload
+                found = True
+                break
+        if not found:
+            raise FileNotFoundError(f"版本不存在: {qa_id} V{ver}")
+        self.save_json_artifact(session_id, "analyses.json", items)
+        meta = self.get_meta(session_id)
+        meta.analysis_success_count = self._unique_success_qa_count(items)
+        meta.touch()
+        self._write_meta(meta)
+        return AnalysisResult.model_validate(payload)
 
     def append_analysis_version(
         self,
@@ -447,10 +484,10 @@ class SessionStore:
 
         qa_raw = _read_json("qa_items.json") or []
         qa_items = [QAItem.model_validate(x) for x in qa_raw] if isinstance(qa_raw, list) else []
-        # 真实题在前，自由设问在后（与报告/逐题翻页一致）
-        qa_items = [q for q in qa_items if not q.is_free_ask] + [
-            q for q in qa_items if q.is_free_ask
-        ]
+        # 森林先序：真实题根在前、自由设问根在后（含各自子树）
+        from src.services.free_followup import ordered_forest
+
+        qa_items = ordered_forest(qa_items)
 
         an_raw = _read_json("analyses.json") or []
         analyses = (
@@ -475,6 +512,17 @@ class SessionStore:
         if not isinstance(free_ask_bank_raw, list):
             free_ask_bank_raw = []
         analyzed_ids = {a.qa_id for a in analyses if a.success}
+        prep = None
+        prep_raw = _read_json("prep_state.json")
+        if isinstance(prep_raw, dict):
+            try:
+                prep = PrepState.model_validate(prep_raw)
+            except Exception as e:
+                logger.warning("准备状态无法读取 %s: %s", session_id, e)
+                prep = PrepState()
+        elif (meta.kind or "review") == "prep":
+            prep = PrepState()
+
         free_ask_bank = []
         for x in free_ask_bank_raw:
             if not isinstance(x, dict) or not x.get("id"):
@@ -504,7 +552,26 @@ class SessionStore:
             clarified_questions=_read_text("clarified_questions.md"),
             free_ask_bank=free_ask_bank,
             artifact_names=artifact_names,
+            prep=prep,
         )
+
+    def load_prep_state(self, session_id: str) -> PrepState:
+        if not self.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        path = self.artifacts_dir(session_id) / "prep_state.json"
+        if not path.exists():
+            return PrepState()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("准备状态损坏 %s: %s", session_id, e)
+            return PrepState()
+        if not isinstance(data, dict):
+            return PrepState()
+        return PrepState.model_validate(data)
+
+    def save_prep_state(self, session_id: str, state: PrepState) -> None:
+        self.save_json_artifact(session_id, "prep_state.json", state.model_dump())
 
     def get_artifact_path(self, session_id: str, name: str) -> Path:
         if name not in ARTIFACT_FILES:

@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from config.llm_config import get_settings
 from config.paths import get_project_root, get_resource_root
 from src.api.middleware import RequestLoggingMiddleware
+from src.api.prep_routes import router as prep_router
 from src.api.routes import router
 from src.utils.logging_setup import setup_logging
 
@@ -57,6 +58,7 @@ app.add_middleware(
 )
 
 app.include_router(router)
+app.include_router(prep_router)
 
 if WEB_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")

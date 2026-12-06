@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -25,7 +24,20 @@ from src.pipeline.events import event_to_sse
 from src.pipeline.review_pipeline import InterviewReviewPipeline
 from src.pipeline.wizard import ParseWizard
 from src.services.context_compress import load_or_build_analysis_context
-from src.services.free_ask import prepare_free_ask, revise_free_ask
+from src.services.free_ask import (
+    free_ask_to_markdown,
+    is_legacy_free_ask_id,
+    next_free_ask_id,
+    prepare_free_ask,
+    revise_free_ask,
+)
+from src.services.free_followup import (
+    free_followup_to_markdown,
+    insert_index_after_subtree,
+    next_followup_id,
+    prepare_free_followup,
+    revise_free_followup,
+)
 from src.services.qa_analyzer import revise_one
 from src.services.report_generator import generate_review_markdown
 from src.storage.resume_notes_history import get_resume_notes_history_store
@@ -98,6 +110,13 @@ class FreeAskCreateBody(BaseModel):
 
 class FreeAskUpdateBody(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
+
+
+class FreeFollowupBody(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
+    base_version: Optional[int] = Field(
+        None, ge=1, description="父题当前查看的分析版本；缺省用最新成功版"
+    )
 
 
 @router.get("/settings")
@@ -216,7 +235,18 @@ async def revise_analysis(session_id: str, qa_id: str, body: ReviseBody):
             resume_notes=detail.resume_notes or "",
             position=detail.meta.position or "待确认",
         )
-        if qa.is_free_ask:
+        if qa.is_free_followup:
+            draft = await revise_free_followup(
+                qa,
+                base_analysis=base,
+                user_feedback=feedback,
+                resume_summary=detail.resume_summary,
+                resume_summary_json=ctx.resume_json,
+                position=detail.meta.position or "待确认",
+                job_description=ctx.job_description,
+                resume_notes=ctx.resume_notes,
+            )
+        elif qa.is_free_ask:
             draft = await revise_free_ask(
                 qa,
                 base_analysis=base,
@@ -237,6 +267,7 @@ async def revise_analysis(session_id: str, qa_id: str, body: ReviseBody):
                 position=detail.meta.position or "待确认",
                 job_description=ctx.job_description,
                 resume_notes=ctx.resume_notes,
+                version_history=versions,
             )
         saved = store.append_analysis_version(
             session_id,
@@ -349,12 +380,14 @@ async def create_free_ask(session_id: str, body: FreeAskCreateBody):
     q = body.question.strip()
     if not q:
         raise HTTPException(status_code=400, detail="请填写自拟问题")
+    bank = store.load_free_ask_bank(session_id)
+    existing_ids = [str(x.get("id") or "") for x in bank if isinstance(x, dict)]
+    existing_ids.extend(q.id for q in store.load_qa_items(session_id))
     item = {
-        "id": f"fa_{uuid.uuid4().hex[:10]}",
+        "id": next_free_ask_id(existing_ids),
         "question": q,
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
-    bank = store.load_free_ask_bank(session_id)
     bank.append(item)
     store.save_free_ask_bank(session_id, bank)
     return {
@@ -448,15 +481,34 @@ async def generate_free_ask(session_id: str, item_id: str):
                 detail="请先完成本场逐题分析（或至少开始分析以建立上下文）后再使用自由设问",
             )
 
+    # 旧 fa_* 在重新分析时迁移为 F1/F2…，标题才能与真实题一致
+    work_id = item_id
+    if is_legacy_free_ask_id(item_id):
+        existing_ids = [str(x.get("id") or "") for x in bank if isinstance(x, dict)]
+        existing_ids.extend(q.id for q in store.load_qa_items(session_id))
+        work_id = next_free_ask_id(existing_ids)
+        for x in bank:
+            if isinstance(x, dict) and x.get("id") == item_id:
+                x["id"] = work_id
+                item = x
+                break
+        store.save_free_ask_bank(session_id, bank)
+        store.remove_qa_and_analyses(session_id, item_id)
+        logger.info(
+            with_ctx("自由设问编号迁移 old=%s new=%s", session_id=session_id),
+            item_id,
+            work_id,
+        )
+
     qa = QAItem(
-        id=item_id,
-        topic="自由设问",
+        id=work_id,
+        topic="",
         question=question,
         answer="",
         origin="free_ask",
     )
     store.upsert_free_ask_qa(session_id, qa)
-    store.clear_analyses_for_qa(session_id, item_id)
+    store.clear_analyses_for_qa(session_id, work_id)
 
     try:
         ctx = load_or_build_analysis_context(
@@ -467,7 +519,7 @@ async def generate_free_ask(session_id: str, item_id: str):
             resume_notes=detail.resume_notes or "",
             position=detail.meta.position or "待确认",
         )
-        analysis = await prepare_free_ask(
+        analysis, topic = await prepare_free_ask(
             qa,
             position=detail.meta.position or "待确认",
             resume_summary=detail.resume_summary,
@@ -475,6 +527,9 @@ async def generate_free_ask(session_id: str, item_id: str):
             job_description=ctx.job_description,
             resume_notes=ctx.resume_notes,
         )
+        qa = qa.model_copy(update={"topic": topic or "未标注"})
+        store.upsert_free_ask_qa(session_id, qa)
+        analysis.raw_markdown = free_ask_to_markdown(analysis, qa)
         store.append_analysis(session_id, analysis)
         review_md = _regenerate_review_md(session_id)
     except ValueError as e:
@@ -497,6 +552,117 @@ async def generate_free_ask(session_id: str, item_id: str):
         "item": _bank_item_view(item, has_analysis=True),
         "items": _list_free_ask_views(store, session_id),
         "qa": qa.model_dump(),
+        "analysis": analysis.model_dump(),
+        "qa_items": [q.model_dump() for q in fresh.qa_items],
+        "analyses": [a.model_dump() for a in fresh.analyses],
+        "interview_review_md": review_md,
+        "warnings": warnings,
+        "migrated_from": item_id if work_id != item_id else None,
+    }
+
+
+@router.post("/sessions/{session_id}/qa/{qa_id}/free-followup")
+async def create_free_followup(session_id: str, qa_id: str, body: FreeFollowupBody):
+    """对已分析题目发起自由追问（子题，可多层）。"""
+    _require_api_key_configured()
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    set_session_id(session_id)
+
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="请填写追问题干")
+
+    detail = store.get_detail(session_id)
+    _assert_session_revisable(detail.meta.status)
+
+    parent = next((q for q in detail.qa_items if q.id == qa_id), None)
+    if parent is None:
+        raise HTTPException(status_code=404, detail=f"父题不存在: {qa_id}")
+
+    parent_versions = store.list_analyses_for_qa(session_id, qa_id)
+    ok_versions = [a for a in parent_versions if a.success]
+    if not ok_versions:
+        raise HTTPException(status_code=409, detail="父题尚无成功分析，无法追问")
+    if body.base_version is not None:
+        parent_analysis = next(
+            (a for a in ok_versions if int(a.version or 1) == int(body.base_version)),
+            None,
+        )
+        if parent_analysis is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"父题基准版本不存在或未成功: V{body.base_version}",
+            )
+    else:
+        parent_analysis = ok_versions[-1]
+
+    items = store.load_qa_items(session_id)
+    new_id = next_followup_id(qa_id, [q.id for q in items])
+    child = QAItem(
+        id=new_id,
+        parent_id=qa_id,
+        topic="",
+        question=question,
+        answer="",
+        origin="free_followup",
+    )
+    try:
+        idx = insert_index_after_subtree(items, qa_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+    store.insert_qa_at(session_id, child, idx)
+
+    try:
+        ctx = load_or_build_analysis_context(
+            store,
+            session_id,
+            resume_summary=detail.resume_summary,
+            job_description=detail.job_description or "",
+            resume_notes=detail.resume_notes or "",
+            position=detail.meta.position or "待确认",
+        )
+        analysis, topic = await prepare_free_followup(
+            child,
+            parent=parent,
+            parent_analysis=parent_analysis,
+            position=detail.meta.position or "待确认",
+            resume_summary=detail.resume_summary,
+            resume_summary_json=ctx.resume_json,
+            job_description=ctx.job_description,
+            resume_notes=ctx.resume_notes,
+        )
+        child = child.model_copy(update={"topic": topic or "未标注"})
+        # 更新题干 topic（保持插入位置）
+        cur = store.load_qa_items(session_id)
+        cur = [child if q.id == child.id else q for q in cur]
+        store.save_qa_items(session_id, cur)
+        analysis.raw_markdown = free_followup_to_markdown(analysis, child)
+        store.append_analysis(session_id, analysis)
+        review_md = _regenerate_review_md(session_id)
+    except ValueError as e:
+        store.remove_qa_and_analyses(session_id, new_id)
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except RuntimeError as e:
+        store.remove_qa_and_analyses(session_id, new_id)
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        store.remove_qa_and_analyses(session_id, new_id)
+        logger.exception(with_ctx("自由追问生成失败", session_id=session_id))
+        raise HTTPException(status_code=500, detail=f"生成失败：{e}") from e
+
+    fresh = store.get_detail(session_id)
+    warnings = list(fresh.meta.warnings or [])
+    if fresh.resume_summary is None:
+        tip = "无简历参照，建议回答可能受限"
+        if tip not in warnings:
+            warnings.append(tip)
+
+    return {
+        "session_id": session_id,
+        "qa": child.model_dump(),
         "analysis": analysis.model_dump(),
         "qa_items": [q.model_dump() for q in fresh.qa_items],
         "analyses": [a.model_dump() for a in fresh.analyses],

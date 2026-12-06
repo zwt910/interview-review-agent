@@ -38,6 +38,12 @@ PROMPT_FILES = {
     # 自由设问（自拟题：考察点 + 建议回答）
     "free_ask_prepare": "free_ask_prepare.txt",
     "free_ask_revise": "free_ask_revise.txt",
+    "free_followup_prepare": "free_followup_prepare.txt",
+    # 面试准备：出题 → 考察点（不看简历）→ 合理回答；修订只重写合理回答
+    "prep_questions": "prep_questions.txt",
+    "prep_assessment": "prep_assessment.txt",
+    "prep_answer": "prep_answer.txt",
+    "prep_revise": "prep_revise.txt",
 }
 
 

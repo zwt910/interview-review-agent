@@ -73,12 +73,21 @@ class QAItem(BaseModel):
     question: str
     answer: str
     flags: QAFlags = Field(default_factory=QAFlags)
-    # interview = 本场真实题；free_ask = 用户自由设问（无原回答）
+    # interview = 本场真实题；free_ask = 自由设问；free_followup = 自由追问（均无现场原答）
     origin: str = "interview"
 
     @property
     def is_free_ask(self) -> bool:
         return (self.origin or "interview") == "free_ask"
+
+    @property
+    def is_free_followup(self) -> bool:
+        return (self.origin or "interview") == "free_followup"
+
+    @property
+    def is_two_segment(self) -> bool:
+        """自由设问 / 自由追问：仅考察点 + 建议回答。"""
+        return self.is_free_ask or self.is_free_followup
 
 
 class AnalysisResult(BaseModel):
@@ -115,6 +124,51 @@ class ParseResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     ok: bool = True
     error: Optional[str] = None
+
+
+class PrepVersion(BaseModel):
+    """面试准备：某一题的一个分析版本。合理回答是否揭晓按版本单独记住。"""
+
+    version: int = 1
+    assessment_point: str = ""
+    reasonable_answer: str = ""
+    revealed: bool = False
+    user_feedback: str = ""
+    based_on_version: Optional[int] = None
+    created_at: str = ""
+    success: bool = True
+    error: Optional[str] = None
+
+
+class PrepQuestion(BaseModel):
+    """面试准备中已确认的题目。user_thought 只存本机，不得送入模型。"""
+
+    id: str
+    parent_id: Optional[str] = None
+    batch_id: str = ""
+    scope: str = ""
+    question: str = ""
+    # ready | failed | analyzing
+    status: str = "ready"
+    user_thought: str = ""
+    versions: list[PrepVersion] = Field(default_factory=list)
+    error: Optional[str] = None
+    created_at: str = ""
+
+
+class PrepDraft(BaseModel):
+    """尚未确认的一批题干。确认前可以改字、删除、手加。"""
+
+    scope: str = ""
+    count: int = 3
+    stems: list[str] = Field(default_factory=list)
+
+
+class PrepState(BaseModel):
+    """一场面试准备的出题与分析结果。打开历史时只读这份落盘数据。"""
+
+    draft: Optional[PrepDraft] = None
+    questions: list[PrepQuestion] = Field(default_factory=list)
 
 
 class PipelineResult(BaseModel):

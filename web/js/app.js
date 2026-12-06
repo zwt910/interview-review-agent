@@ -12,6 +12,7 @@
     topbarTitle: document.getElementById("topbar-title"),
     topbarActions: document.getElementById("topbar-actions"),
     btnNew: document.getElementById("btn-new"),
+    btnPrep: document.getElementById("btn-prep"),
     btnSettings: document.getElementById("btn-settings"),
     btnToggle: document.getElementById("btn-toggle-sidebar"),
     toastHost: document.getElementById("toast-host"),
@@ -46,6 +47,7 @@
     stageStartedAt: 0,
     stageTimerId: null,
     stageStep: null,
+    prepComposer: null,
   };
 
   function groupAnalysesByQa(analyses) {
@@ -144,11 +146,210 @@
   }
 
   function renderMarkdown(md) {
-    if (typeof marked === "undefined") {
-      return `<pre class="raw-box">${escapeHtml(md || "")}</pre>`;
+    const parse = typeof marked !== "undefined" ? marked.parse || marked : null;
+    if (typeof parse !== "function") {
+      // 不用 <pre>：会套上深色代码块样式，整页看起来像黑底
+      return `<div class="raw-box">${escapeHtml(md || "")}</div>`;
     }
-    marked.setOptions({ breaks: true, gfm: true });
-    return marked.parse(md || "_（空）_");
+    if (typeof marked.setOptions === "function") {
+      marked.setOptions({ breaks: true, gfm: true });
+    }
+    return parse(md || "_（空）_");
+  }
+
+  function copyBtnHtml() {
+    return `<button type="button" class="btn-copy-section" title="复制本段正文">复制</button>`;
+  }
+
+  function isCopyablePlain(text) {
+    const t = String(text || "")
+      .replace(/\u00a0/g, " ")
+      .trim();
+    if (!t) return false;
+    if (/^_?（空）_?$/.test(t)) return false;
+    if (/^_?（无）_?$/.test(t)) return false;
+    if (t === "无法生成" || t === "_无法生成_") return false;
+    return true;
+  }
+
+  function copyViaExecCommand(text) {
+    const ta = document.createElement("textarea");
+    ta.value = String(text || "");
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  async function writeClipboard(text) {
+    const value = String(text || "");
+    // 桌面窗口：WebView 的 clipboard API 常写不进系统剪贴板，优先走原生桥
+    const api = window.pywebview && window.pywebview.api;
+    if (api && typeof api.copy_text === "function") {
+      try {
+        const res = await api.copy_text(value);
+        if (res && res.ok) return;
+      } catch (_) {
+        /* 继续回退 */
+      }
+    }
+    // 浏览器 / 回退：同步 execCommand（需在点击手势内尽早调用）
+    if (copyViaExecCommand(value)) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      return;
+    }
+    throw new Error("复制失败");
+  }
+
+  async function copyPlainWithButtonFeedback(text, btn) {
+    const plain = String(text || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (!isCopyablePlain(plain)) {
+      toast("没有可复制的内容", "error");
+      return;
+    }
+    try {
+      await writeClipboard(plain);
+    } catch (e) {
+      toast(e.message || "复制失败", "error");
+      return;
+    }
+    if (!btn) return;
+    const prev = btn.textContent;
+    btn.textContent = "已复制";
+    btn.disabled = true;
+    window.setTimeout(() => {
+      btn.textContent = prev || "复制";
+      btn.disabled = false;
+    }, 1200);
+  }
+
+  function plainTextAfterHeadingRow(row) {
+    if (!row) return "";
+    const parts = [];
+    let el = row.nextElementSibling;
+    while (el) {
+      if (
+        el.matches(
+          "h1,h2,h3,h4,.section-heading-row,.prep-label-row,hr,.prep-learn,.prep-versions,label"
+        )
+      ) {
+        break;
+      }
+      if (el.classList?.contains("prep-label")) break;
+      if (el.matches("button")) break;
+      parts.push(el.innerText || "");
+      el = el.nextElementSibling;
+    }
+    return parts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function analysisSectionPlain(a, qa, key) {
+    if (!a) return "";
+    if (key === "assessment") return String(a.assessment_point || "").trim();
+    if (key === "original") {
+      return String(a.original_answer || qa?.answer || "").trim();
+    }
+    if (key === "issues") {
+      const list = a.issues || [];
+      if (!list.length) return "";
+      return list.map((i) => `- ${i}`).join("\n").trim();
+    }
+    if (key === "answer") return String(a.improved_answer || "").trim();
+    return "";
+  }
+
+  /** 给分析段 h3/h4 标题挂上「复制」；可选在末段再挂修订/追问按钮。 */
+  function injectSectionCopyChrome(bodyHtml, { twoSeg = false, actionBtns = "" } = {}) {
+    const specs = twoSeg
+      ? [
+          {
+            re: /<(h[34])([^>]*)>\s*1\.\s*问题考察点\s*<\/\1>/i,
+            key: "assessment",
+            extra: "",
+          },
+          {
+            re: /<(h[34])([^>]*)>\s*2\.\s*建议回答\s*<\/\1>/i,
+            key: "answer",
+            extra: actionBtns || "",
+          },
+        ]
+      : [
+          {
+            re: /<(h[34])([^>]*)>\s*1\.\s*问题考察点\s*<\/\1>/i,
+            key: "assessment",
+            extra: "",
+          },
+          {
+            re: /<(h[34])([^>]*)>\s*2\.\s*原文回答\s*<\/\1>/i,
+            key: "original",
+            extra: "",
+          },
+          {
+            re: /<(h[34])([^>]*)>\s*3\.\s*原回答不妥之处\s*<\/\1>/i,
+            key: "issues",
+            extra: "",
+          },
+          {
+            re: /<(h[34])([^>]*)>\s*4\.\s*合理回答（改进示例）\s*<\/\1>/i,
+            key: "answer",
+            extra: actionBtns || "",
+          },
+        ];
+    let out = bodyHtml;
+    for (const spec of specs) {
+      out = out.replace(spec.re, (full) => {
+        return `<div class="section-heading-row" data-copy-key="${spec.key}">${full}<button type="button" class="btn-copy-section" data-copy-section="${spec.key}" title="复制本段正文">复制</button>${spec.extra}</div>`;
+      });
+    }
+    return out;
+  }
+
+  /** 长篇报告：不区分两段/四段，凡匹配段标题都挂复制。 */
+  function injectReportSectionCopyChrome(bodyHtml) {
+    const re =
+      /<(h[34])([^>]*)>\s*([1-4])\.\s*(问题考察点|原文回答|原回答不妥之处|合理回答（改进示例）|建议回答)\s*<\/\1>/gi;
+    return bodyHtml.replace(re, (full) => {
+      return `<div class="section-heading-row">${full}${copyBtnHtml()}</div>`;
+    });
+  }
+
+  function bindSectionCopyButtons(root, getTextByKey) {
+    if (!root) return;
+    root.querySelectorAll(".btn-copy-section").forEach((btn) => {
+      const key = btn.dataset.copySection;
+      const row = btn.closest(".section-heading-row, .prep-label-row");
+      let plain = "";
+      if (key && typeof getTextByKey === "function") {
+        plain = getTextByKey(key) || "";
+      } else {
+        plain = plainTextAfterHeadingRow(row);
+      }
+      if (!isCopyablePlain(plain)) {
+        btn.remove();
+        return;
+      }
+      btn.addEventListener("click", () => {
+        const fresh =
+          key && typeof getTextByKey === "function"
+            ? getTextByKey(key)
+            : plainTextAfterHeadingRow(btn.closest(".section-heading-row, .prep-label-row"));
+        copyPlainWithButtonFeedback(fresh, btn);
+      });
+    });
   }
 
   function formatTime(iso) {
@@ -180,11 +381,23 @@
     return (qa?.origin || "interview") === "free_ask";
   }
 
+  function isFreeFollowupQa(qa) {
+    return (qa?.origin || "interview") === "free_followup";
+  }
+
+  function isTwoSegmentQa(qa) {
+    return isFreeAskQa(qa) || isFreeFollowupQa(qa);
+  }
+
   function analysisToMarkdown(a, qa) {
     if (!a) return "_尚未生成_";
-    if (isFreeAskQa(qa)) {
+    if (isTwoSegmentQa(qa)) {
+      const topic = (qa?.topic || "").trim() || "未标注";
+      const kind = isFreeFollowupQa(qa) ? "自由追问" : "自由设问";
+      const parentBit =
+        isFreeFollowupQa(qa) && qa?.parent_id ? `（追问自 ${qa.parent_id}）` : "";
       return [
-        `## ${qa?.id || a.qa_id || ""}｜自由设问`,
+        `## ${qa?.id || a.qa_id || ""}｜${kind}｜话题：${topic}${parentBit}`,
         "",
         `**问：** ${qa?.question || ""}`,
         "",
@@ -238,7 +451,7 @@
   function renderSessionList() {
     const list = els.sessionList;
     if (!state.sessions.length) {
-      list.innerHTML = `<div class="session-empty">还没有历史会话。<br />点上方「新建复盘」开始。</div>`;
+      list.innerHTML = `<div class="session-empty">还没有历史会话。<br />点上方「新建复盘」或「面试准备」开始。</div>`;
       return;
     }
     list.innerHTML = state.sessions
@@ -246,12 +459,15 @@
         const active = s.session_id === state.activeId ? "active" : "";
         const sid = escapeHtml(s.session_id);
         const title = escapeHtml(s.title || s.session_id);
+        const isPrep = (s.kind || "review") === "prep";
+        const badge = isPrep ? `<span class="kind-badge">准备</span>` : "";
+        const stText = isPrep ? prepStatusLabel(s) : statusLabel(s.status);
         return `
           <div class="session-item ${active}" data-id="${sid}" role="listitem">
             <button type="button" class="session-item-main" data-id="${sid}" title="${title}">
-              <div class="t">${title}</div>
+              <div class="t">${badge}${title}</div>
               <div class="m">
-                <span>${escapeHtml(statusLabel(s.status))}</span>
+                <span>${escapeHtml(stText)}</span>
                 <span>${s.qa_count || 0} 题</span>
                 <span>${escapeHtml(formatTime(s.updated_at))}</span>
               </div>
@@ -309,8 +525,19 @@
     return `${m.status}|${m.workflow_step}|${n}|${m.updated_at || ""}`;
   }
 
+  function prepStatusLabel(s) {
+    if (s.status === "analyzing" || s.status === "running") return "生成中";
+    if (s.status === "failed") return "失败";
+    if ((s.qa_count || 0) > 0) return "准备记录";
+    return "待出题";
+  }
+
   function paintSessionDetail(id, detail) {
     state.detail = detail;
+    if ((detail.meta?.kind || "review") === "prep") {
+      renderPrepWorkspace(detail);
+      return;
+    }
     const step = detail.meta?.workflow_step || "";
     const st = detail.meta?.status || "";
     if (
@@ -398,7 +625,8 @@
         st === "analyzing" ||
         st === "running" ||
         st === "paused";
-      if (inFlight) startWatchProgress(id);
+      const isPrep = (detail.meta?.kind || "review") === "prep";
+      if (inFlight && !isPrep) startWatchProgress(id);
       else stopWatchProgress();
       closeSidebarOnMobile();
     } catch (e) {
@@ -489,7 +717,10 @@
     if (state.tab === "per_qa") {
       body = renderPerQaBody(vm);
     } else if (state.tab === "report") {
-      body = `<div class="markdown-body">${renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_")}</div>`;
+      const reportHtml = injectReportSectionCopyChrome(
+        renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_")
+      );
+      body = `<div class="markdown-body analysis-noselect" id="report-markdown">${reportHtml}</div>`;
     } else if (state.tab === "free_ask") {
       body = renderFreeAskPanel(vm);
     } else if (state.tab === "extras") {
@@ -569,6 +800,11 @@
       requestAnimationFrame(() => bindFreeAskPanel(vm));
     }
 
+    if (state.tab === "report") {
+      const reportRoot = document.getElementById("report-markdown");
+      bindSectionCopyButtons(reportRoot);
+    }
+
     if (state.tab === "per_qa") {
       requestAnimationFrame(() => syncQaNavFooter());
       const prev = document.getElementById("nav-prev");
@@ -603,6 +839,11 @@
         jumpInput.addEventListener("focus", () => jumpInput.select());
       }
       bindPerQaVersionControls(vm);
+      const perQaRoot = document.querySelector(".per-qa-scroll .markdown-body");
+      const ctx = currentPerQaContext(vm);
+      bindSectionCopyButtons(perQaRoot, (key) =>
+        analysisSectionPlain(ctx.analysis, ctx.qa, key)
+      );
     }
 
     if (state.tab !== "per_qa") {
@@ -670,6 +911,89 @@
     }
     if (submit) {
       submit.onclick = () => submitRevise(vm, ctx);
+    }
+
+    const followBtn = document.getElementById("btn-free-followup");
+    const followModal = document.getElementById("followup-modal");
+    const followCancel = document.getElementById("followup-cancel");
+    const followSubmit = document.getElementById("followup-submit");
+    if (followBtn && followModal) {
+      followBtn.onclick = () => {
+        if (!canReviseQa(vm) || !ctx.analysis?.success) {
+          toast("请在分析完成或暂停、且本版成功后再追问", "error");
+          return;
+        }
+        followModal.hidden = false;
+        document.getElementById("followup-question")?.focus();
+      };
+    }
+    if (followCancel && followModal) {
+      followCancel.onclick = () => {
+        followModal.hidden = true;
+      };
+      followModal.addEventListener("click", (e) => {
+        if (e.target === followModal) followModal.hidden = true;
+      });
+    }
+    if (followSubmit) {
+      followSubmit.onclick = () => submitFreeFollowup(vm, ctx);
+    }
+  }
+
+  async function submitFreeFollowup(vm, ctx) {
+    if (state.revising) return;
+    const question = document.getElementById("followup-question")?.value?.trim() || "";
+    if (!question) {
+      toast("请填写追问题干", "error");
+      return;
+    }
+    if (!ctx.qaId || !ctx.analysis?.success) {
+      toast("当前题目无效或尚未成功分析", "error");
+      return;
+    }
+    const baseVersion = Number(ctx.analysis.version) || 1;
+    const submit = document.getElementById("followup-submit");
+    const cancel = document.getElementById("followup-cancel");
+    const panel = document.getElementById("followup-progress");
+    const lab = document.getElementById("followup-progress-label");
+    state.revising = true;
+    if (submit) submit.disabled = true;
+    if (cancel) cancel.disabled = true;
+    if (panel) panel.classList.add("visible");
+    const started = Date.now();
+    const tick = () => {
+      if (!lab) return;
+      lab.textContent = `正在生成自由追问…${Math.floor((Date.now() - started) / 1000)}s`;
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    try {
+      const data = await api(
+        `/sessions/${encodeURIComponent(vm.sessionId)}/qa/${encodeURIComponent(ctx.qaId)}/free-followup`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, base_version: baseVersion }),
+        }
+      );
+      applySessionPayload(data);
+      const newId = data.qa?.id;
+      const byQa = groupAnalysesByQa(data.analyses || []);
+      const ordered = (data.qa_items || []).filter((q) => byQa[q.id]?.length);
+      const idx = ordered.findIndex((q) => q.id === newId);
+      if (idx >= 0) state.qaIndex = idx;
+      const modal = document.getElementById("followup-modal");
+      if (modal) modal.hidden = true;
+      toast("追问已生成", "ok");
+      renderResultView();
+    } catch (e) {
+      toast(e.message || "追问生成失败", "error");
+    } finally {
+      clearInterval(timer);
+      state.revising = false;
+      if (submit) submit.disabled = false;
+      if (cancel) cancel.disabled = false;
+      if (panel) panel.classList.remove("visible");
     }
   }
 
@@ -1186,10 +1510,15 @@
     const revisable = canReviseQa(vm);
     const multi = versions.length > 1;
 
-    const freeAsk = isFreeAskQa(cur.qa);
+    const twoSeg = isTwoSegmentQa(cur.qa);
+    const followable = revisable && !!curAnalysis?.success;
     const reviseBtn = revisable
       ? `<button type="button" class="version-chip revise-chip" id="btn-revise-qa">输入要求并修改</button>`
       : `<button type="button" class="version-chip revise-chip" id="btn-revise-qa" disabled title="分析完成或暂停后可修改">输入要求并修改</button>`;
+    const followBtn = followable
+      ? `<button type="button" class="btn-free-ask btn-free-followup" id="btn-free-followup">自由追问</button>`
+      : `<button type="button" class="btn-free-ask btn-free-followup" id="btn-free-followup" disabled title="分析完成或暂停且本版成功后可追问">自由追问</button>`;
+    const actionBtns = `${reviseBtn}${followBtn}`;
 
     const versionBar =
       versions.length > 0
@@ -1211,19 +1540,11 @@
           </div>`
         : "";
 
-    // 真实题：修改按钮挂到「4. 合理回答」；自由设问：挂到「2. 建议回答」
-    let bodyHtml = renderMarkdown(md);
-    if (freeAsk) {
-      bodyHtml = bodyHtml.replace(
-        /(<h3[^>]*>\s*2\.\s*建议回答\s*<\/h3>)/,
-        `<div class="section-heading-row">$1${reviseBtn}</div>`
-      );
-    } else {
-      bodyHtml = bodyHtml.replace(
-        /(<h3[^>]*>\s*4\.\s*合理回答（改进示例）\s*<\/h3>)/,
-        `<div class="section-heading-row">$1${reviseBtn}</div>`
-      );
-    }
+    // 各分析段标题旁挂「复制」；真实题末段 / 两段题建议回答旁再挂修订与自由追问
+    const bodyHtml = injectSectionCopyChrome(renderMarkdown(md), {
+      twoSeg,
+      actionBtns,
+    });
 
     const feedbackNote =
       curAnalysis?.user_feedback
@@ -1245,7 +1566,7 @@
         <div class="per-qa-scroll">
           ${versionBar}
           ${feedbackNote}
-          <div class="markdown-body">${bodyHtml}</div>
+          <div class="markdown-body analysis-noselect">${bodyHtml}</div>
         </div>
         <div class="qa-nav-footer">
           <div class="qa-nav">
@@ -1266,12 +1587,12 @@
         <div class="modal-card" role="dialog" aria-labelledby="revise-title">
           <h3 id="revise-title">按要求修改本分析结果</h3>
           <p class="hint">${
-            freeAsk
-              ? `将保持考察点不变，只按你的要求重写建议回答；基于当前 <strong>V${curVer}</strong>。`
-              : `说明你不满意之处或希望如何改写；将基于当前查看的 <strong>V${curVer}</strong> 重新生成。`
+            twoSeg
+              ? `将保持考察点不变，只按你的要求重写建议回答；可在当前 <strong>V${curVer}</strong> 建议回答基础上改。`
+              : `将保持考察点与不妥之处不变，只按你的要求重写合理回答；可在当前 <strong>V${curVer}</strong> 合理回答基础上改。`
           }</p>
           <textarea id="revise-feedback" rows="6" placeholder="${
-            freeAsk
+            twoSeg
               ? "例如：建议回答请更突出量化结果，并控制在两分钟口述篇幅…"
               : "例如：第4段改进回答请更突出用户侧指标，并缩短篇幅…"
           }"></textarea>
@@ -1280,6 +1601,18 @@
             <button type="button" class="btn-primary" id="revise-submit">按要求重新生成</button>
           </div>
           <div class="progress-panel" id="revise-progress"><div id="revise-progress-label"></div></div>
+        </div>
+      </div>
+      <div class="modal-backdrop" id="followup-modal" hidden>
+        <div class="modal-card" role="dialog" aria-labelledby="followup-title">
+          <h3 id="followup-title">自由追问</h3>
+          <p class="hint">针对当前题 <strong>${escapeHtml(cur.qa?.id || "")}</strong>（V${curVer}）自拟一道追问；将生成考察点与建议回答。</p>
+          <textarea id="followup-question" rows="5" placeholder="例如：刚才提到的指标，具体是怎么拆解到周维度的？"></textarea>
+          <div class="modal-actions">
+            <button type="button" class="btn-ghost" id="followup-cancel">取消</button>
+            <button type="button" class="btn-primary" id="followup-submit">生成追问分析</button>
+          </div>
+          <div class="progress-panel" id="followup-progress"><div id="followup-progress-label"></div></div>
         </div>
       </div>
     `;
@@ -2447,10 +2780,983 @@
     }
   }
 
+  // ---------- 面试准备 ----------
+
+  function applyPrepPayload(data) {
+    if (!data) return;
+    if (!state.detail) state.detail = {};
+    if (data.prep) state.detail.prep = data.prep;
+    if (data.meta) {
+      state.detail.meta = data.meta;
+      const i = state.sessions.findIndex((s) => s.session_id === data.meta.session_id);
+      if (i >= 0) state.sessions[i] = data.meta;
+      else state.sessions.unshift(data.meta);
+      renderSessionList();
+    }
+  }
+
+  function rerenderPrep(scrollToId) {
+    const y = els.workspace.scrollTop;
+    if (state.detail) renderPrepWorkspace(state.detail);
+    if (scrollToId) {
+      const node = document.getElementById(`prep-q-${scrollToId}`);
+      if (node) {
+        node.scrollIntoView({ block: "start" });
+        return;
+      }
+    }
+    els.workspace.scrollTop = y;
+  }
+
+  function pickPrepVersion(q) {
+    const versions = q?.versions || [];
+    if (!versions.length) return null;
+    const want = state.selectedVersions[q.id];
+    if (want != null) {
+      const found = versions.find((v) => Number(v.version) === Number(want));
+      if (found) return found;
+    }
+    return versions[versions.length - 1];
+  }
+
+  function prepHasAnswer(ver) {
+    return !!(ver && ver.success && String(ver.reasonable_answer || "").trim());
+  }
+
+  function renderPrepQuestionCard(q) {
+    const ver = pickPrepVersion(q);
+    const versions = q.versions || [];
+    const point = (ver && ver.assessment_point) || "";
+    const hasAnswer = prepHasAnswer(ver);
+    const failed = q.status === "failed" || (ver && ver.success === false);
+    const analyzing = q.status === "analyzing" && !ver;
+    const parentBit = q.parent_id
+      ? `<span class="prep-kicker">追问自 ${escapeHtml(q.parent_id)}</span>`
+      : `<span class="prep-kicker">准备题</span>`;
+    const versionBar =
+      versions.length > 1
+        ? `<div class="prep-versions">${versions
+            .map((v) => {
+              const on = ver && Number(v.version) === Number(ver.version) ? "active" : "";
+              return `<button type="button" class="prep-ver ${on}" data-ver="${v.version}">V${v.version}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+    const feedback =
+      ver && String(ver.user_feedback || "").trim()
+        ? `<p class="hint">这版按要求修订：${escapeHtml(ver.user_feedback)}</p>`
+        : "";
+    let answerBlock = "";
+    if (analyzing) {
+      answerBlock = `<p class="hint">正在分析这道题…</p>`;
+    } else if (hasAnswer && ver.revealed) {
+      const answerCopy = isCopyablePlain(ver.reasonable_answer)
+        ? `<button type="button" class="btn-copy-section" title="复制本段正文">复制</button>`
+        : "";
+      answerBlock = `
+        <div class="prep-answer">
+          <div class="prep-label-row">
+            <div class="prep-label">合理回答</div>
+            ${answerCopy}
+          </div>
+          <div class="markdown-body analysis-noselect">${renderMarkdown(ver.reasonable_answer)}</div>
+          <button type="button" class="btn-ghost prep-hide">收起</button>
+        </div>`;
+    } else if (hasAnswer) {
+      answerBlock = `<button type="button" class="prep-think">自己先思考一下吧</button>`;
+    }
+    const errorBlock = failed
+      ? `<p class="prep-error">${escapeHtml(q.error || (ver && ver.error) || "分析失败")}</p>
+         <button type="button" class="btn-secondary prep-retry">重试这一题</button>`
+      : "";
+    const learnBlock = hasAnswer
+      ? `
+        <div class="prep-learn">
+          <label>修订合理回答（考察点不变）</label>
+          <textarea class="prep-revise-input" rows="2" placeholder="想怎么改这版合理回答？例如：更短、先讲结论"></textarea>
+          <button type="button" class="btn-secondary prep-revise-btn">按要求修订</button>
+          <label>继续追问（题干由你来写）</label>
+          <textarea class="prep-follow-input" rows="2" placeholder="写下追问，例如：当时的指标是怎么定的？"></textarea>
+          <button type="button" class="btn-secondary prep-follow-btn">生成追问</button>
+        </div>`
+      : "";
+    const pointCopy = isCopyablePlain(point)
+      ? `<button type="button" class="btn-copy-section" title="复制本段正文">复制</button>`
+      : "";
+    const pointBlock = point
+      ? `<div class="prep-label-row"><div class="prep-label">考察点</div>${pointCopy}</div><div class="markdown-body analysis-noselect">${renderMarkdown(point)}</div>`
+      : analyzing
+        ? ""
+        : `<p class="hint">考察点还没有生成。</p>`;
+    return `
+      <article class="prep-q" id="prep-q-${escapeHtml(q.id)}" data-qid="${escapeHtml(q.id)}" data-version="${ver ? ver.version : ""}">
+        <header class="prep-q-head">
+          <div>${parentBit}<span class="prep-qid">${escapeHtml(q.id)}</span></div>
+          <button type="button" class="btn-danger prep-del">删除</button>
+        </header>
+        <div class="prep-stem">${escapeHtml(q.question || "")}</div>
+        ${pointBlock}
+        ${versionBar}
+        ${feedback}
+        <label class="prep-label" for="thought-${escapeHtml(q.id)}">我的思路（可选）</label>
+        <p class="hint">只保存在本机，不会发给模型。</p>
+        <textarea id="thought-${escapeHtml(q.id)}" class="prep-thought" rows="3" placeholder="先把你自己的讲法写在这里，再对照合理回答。">${escapeHtml(q.user_thought || "")}</textarea>
+        ${answerBlock}
+        ${errorBlock}
+        ${learnBlock}
+      </article>`;
+  }
+
+  function renderPrepTree(q, byParent) {
+    const kids = (byParent[q.id] || []).map((child) => renderPrepTree(child, byParent)).join("");
+    return `<div class="prep-node">${renderPrepQuestionCard(q)}${kids ? `<div class="prep-children">${kids}</div>` : ""}</div>`;
+  }
+
+  function renderPrepBatches(questions) {
+    const known = new Set((questions || []).map((q) => q.id));
+    const byParent = {};
+    const roots = [];
+    (questions || []).forEach((q) => {
+      const pid = (q.parent_id || "").trim();
+      if (pid && known.has(pid)) {
+        if (!byParent[pid]) byParent[pid] = [];
+        byParent[pid].push(q);
+      } else {
+        roots.push(q);
+      }
+    });
+    const batches = [];
+    const index = {};
+    roots.forEach((q) => {
+      const bid = q.batch_id || "B0";
+      if (index[bid] == null) {
+        index[bid] = batches.length;
+        batches.push({ id: bid, scope: q.scope || "", items: [q] });
+      } else {
+        batches[index[bid]].items.push(q);
+      }
+    });
+    if (!batches.length) {
+      return `<div class="empty-state compact">确认题目并分析后，会按批次列在这里。</div>`;
+    }
+    return batches
+      .map((batch) => {
+        return `
+          <section class="prep-batch">
+            <p class="prep-batch-scope">本批范围：${escapeHtml(batch.scope || "（未填写）")}</p>
+            ${batch.items.map((q) => renderPrepTree(q, byParent)).join("")}
+          </section>`;
+      })
+      .join("");
+  }
+
+  function renderPrepWorkspace(detail) {
+    const meta = detail?.meta || {};
+    const prep = detail?.prep || { draft: null, questions: [] };
+    const failed = meta.status === "failed";
+    els.topbarTitle.textContent = meta.title || "面试准备";
+    els.topbarActions.innerHTML = failed
+      ? `<button type="button" class="btn-danger" id="act-delete">删除</button>`
+      : `
+      <button type="button" class="btn-secondary" id="act-rename">重命名</button>
+      <button type="button" class="btn-secondary" id="act-prep-export" title="只包含已经点开的合理回答">下载</button>
+      <button type="button" class="btn-danger" id="act-delete">删除</button>`;
+    document.getElementById("act-delete")?.addEventListener("click", () => deleteActive());
+    document.getElementById("act-rename")?.addEventListener("click", () => renameActive());
+    document.getElementById("act-prep-export")?.addEventListener("click", () => downloadPrepExport(meta.session_id, meta.position));
+
+    if (failed) {
+      els.workspace.innerHTML = `
+        <div class="panel">
+          <h2>这次准备没有建立成功</h2>
+          <p class="prep-error">${escapeHtml(meta.error || "材料没有准备好")}</p>
+          <p class="hint">可以删掉这条记录后重新开始。复盘流程不受影响。</p>
+        </div>`;
+      return;
+    }
+
+    const draft = prep.draft || null;
+    const scopeValue = draft?.scope || state.prepComposer?.scope || "";
+    const countValue = Number(draft?.count || state.prepComposer?.count || 3);
+    const countOptions = [1, 2, 3, 4, 5]
+      .map((n) => `<option value="${n}" ${n === countValue ? "selected" : ""}>${n} 道</option>`)
+      .join("");
+    const genLabel = draft ? "重新生成本批" : "生成面试题";
+    const appendHint =
+      (prep.questions || []).length && !draft
+        ? `<p class="hint">已确认的题会保留，新的一批追加在后面。</p>`
+        : "";
+    const draftHtml = draft
+      ? `
+        <section class="prep-draft">
+          <h3>待确认的题目</h3>
+          <p class="hint">可以改题干、删掉某一题，或自己加一题。确认之后题干不再修改，才会写考察点和合理回答。</p>
+          <div id="prep-draft-list">
+            ${(draft.stems || [])
+              .map(
+                (stem, i) => `
+              <div class="prep-draft-row">
+                <span class="prep-draft-num">${i + 1}</span>
+                <textarea class="prep-stem-input" rows="2">${escapeHtml(stem || "")}</textarea>
+                <button type="button" class="btn-ghost prep-stem-del" data-stem="${i}">删除</button>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn-secondary" id="prep-add-stem">自己加一题</button>
+            <button type="button" class="btn-ghost" id="prep-clear-draft">清空未确认题目</button>
+            <button type="button" class="btn-primary" id="prep-confirm">确认并分析</button>
+          </div>
+        </section>`
+      : "";
+    const warnHtml = (meta.warnings || []).length
+      ? `<div class="warnings"><strong>提示</strong><ul>${meta.warnings
+          .slice(0, 6)
+          .map((w) => `<li>${escapeHtml(w)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+    const vm = {
+      sessionId: meta.session_id,
+      hasResume: !!meta.has_resume,
+      resumeFilename: meta.resume_filename || "",
+      resumeExt: fileExt(meta.resume_filename || ""),
+      jd: detail.job_description || "",
+      resumeNotes: detail.resume_notes || "",
+    };
+
+    els.workspace.innerHTML = `
+      <div class="panel prep-page">
+        <div class="meta-row">
+          <span class="chip">${escapeHtml(meta.position || "待确认")}</span>
+          <span class="kind-badge">准备</span>
+        </div>
+        ${warnHtml}
+        <section class="prep-composer">
+          <label for="prep-scope">提问范围</label>
+          <p class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</p>
+          <textarea id="prep-scope" rows="3" placeholder="针对简历中的某项目提问">${escapeHtml(scopeValue)}</textarea>
+          <div class="prep-count-row">
+            <label for="prep-count">本次出题数量</label>
+            <select id="prep-count">${countOptions}</select>
+          </div>
+          ${appendHint}
+          <div class="form-actions">
+            <button type="button" class="btn-primary" id="prep-generate">${genLabel}</button>
+          </div>
+        </section>
+        ${draftHtml}
+        <div class="progress-panel" id="progress-panel"><div id="progress-label"></div></div>
+        <h3 class="prep-confirmed-title">已确认的题目</h3>
+        ${renderPrepBatches(prep.questions || [])}
+        <details class="prep-materials">
+          <summary>本次材料</summary>
+          ${renderExtrasBody(vm)}
+        </details>
+      </div>`;
+
+    bindAutosizeTextarea(document.getElementById("prep-scope"), 72);
+    document.querySelectorAll(".prep-stem-input, .prep-thought, .prep-revise-input, .prep-follow-input").forEach((ta) => {
+      bindAutosizeTextarea(ta, 64);
+    });
+    document.getElementById("prep-generate")?.addEventListener("click", () => onPrepGenerate(meta.session_id, !!draft));
+    document.getElementById("prep-add-stem")?.addEventListener("click", () => onPrepAddStem(meta.session_id));
+    document.getElementById("prep-clear-draft")?.addEventListener("click", () => onPrepClearDraft(meta.session_id));
+    document.getElementById("prep-confirm")?.addEventListener("click", () => onPrepConfirm(meta.session_id, draft));
+    document.querySelectorAll(".prep-stem-input").forEach((ta) => {
+      ta.addEventListener("input", () => schedulePrepDraft(meta.session_id));
+    });
+    document.querySelectorAll(".prep-stem-del").forEach((btn) => {
+      btn.addEventListener("click", () => onPrepDeleteStem(meta.session_id, Number(btn.dataset.stem)));
+    });
+    document.querySelectorAll(".prep-q").forEach((card) => {
+      const qid = card.dataset.qid;
+      const version = Number(card.dataset.version);
+      bindSectionCopyButtons(card);
+      card.querySelector(".prep-del")?.addEventListener("click", () => onPrepDeleteQuestion(meta.session_id, qid));
+      card.querySelector(".prep-think")?.addEventListener("click", () => togglePrepReveal(meta.session_id, qid, version, true));
+      card.querySelector(".prep-hide")?.addEventListener("click", () => togglePrepReveal(meta.session_id, qid, version, false));
+      card.querySelector(".prep-retry")?.addEventListener("click", () => retryPrepQuestion(meta.session_id, qid));
+      card.querySelectorAll(".prep-ver").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await flushPrepThoughts(meta.session_id);
+          state.selectedVersions[qid] = Number(btn.dataset.ver);
+          rerenderPrep(qid);
+        });
+      });
+      const thought = card.querySelector(".prep-thought");
+      if (thought) {
+        thought.addEventListener("input", () => schedulePrepThought(meta.session_id, qid, thought.value));
+        thought.addEventListener("focusout", () => flushPrepThought(meta.session_id, qid, thought.value));
+      }
+      card.querySelector(".prep-revise-btn")?.addEventListener("click", () => {
+        const feedback = card.querySelector(".prep-revise-input")?.value || "";
+        revisePrepQuestion(meta.session_id, qid, version, feedback);
+      });
+      card.querySelector(".prep-follow-btn")?.addEventListener("click", () => {
+        const question = card.querySelector(".prep-follow-input")?.value || "";
+        followupPrepQuestion(meta.session_id, qid, question);
+      });
+    });
+    mountExtrasPreview();
+  }
+
+  function currentPrepScope() {
+    return document.getElementById("prep-scope")?.value?.trim() || "";
+  }
+
+  function currentPrepCount() {
+    const n = Number(document.getElementById("prep-count")?.value || 3);
+    return n >= 1 && n <= 5 ? n : 3;
+  }
+
+  function currentPrepStems() {
+    return [...document.querySelectorAll(".prep-stem-input")].map((el) => el.value);
+  }
+
+  function enqueuePrepDraft(sessionId, stems) {
+    const snapshot = stems.slice();
+    const scope = currentPrepScope();
+    const body = { stems: snapshot };
+    if (scope) body.scope = scope;
+    state.prepDraftChain = (state.prepDraftChain || Promise.resolve()).catch(() => {}).then(async () => {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/draft`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      applyPrepPayload(data);
+      return data;
+    });
+    return state.prepDraftChain;
+  }
+
+  function schedulePrepDraft(sessionId) {
+    if (state.prepDraftTimer) clearTimeout(state.prepDraftTimer);
+    state.prepDraftTimer = setTimeout(() => {
+      state.prepDraftTimer = null;
+      enqueuePrepDraft(sessionId, currentPrepStems()).catch((e) => {
+        toast(e.message || "题干没有保存", "error");
+      });
+    }, 400);
+  }
+
+  async function flushPrepThoughts(sessionId) {
+    const cards = [...document.querySelectorAll(".prep-q")];
+    for (const card of cards) {
+      const qid = card.dataset.qid;
+      const thought = card.querySelector(".prep-thought");
+      if (qid && thought) await flushPrepThought(sessionId, qid, thought.value);
+    }
+  }
+
+  async function onPrepGenerate(sessionId, hasDraft) {
+    const run = () => generatePrepDraft(sessionId);
+    if (!currentPrepScope()) {
+      toast("请先填写提问范围", "error");
+      return;
+    }
+    if (hasDraft) {
+      showWizardConfirm({
+        title: "重新生成本批？",
+        message: "将替换当前未确认的题目。已经确认过的题会保留。",
+        confirmText: "重新生成",
+        onConfirm: run,
+      });
+      return;
+    }
+    await run();
+  }
+
+  async function generatePrepDraft(sessionId) {
+    if (state.generating) return;
+    await flushPrepThoughts(sessionId);
+    const scope = currentPrepScope();
+    const count = currentPrepCount();
+    if (!scope) {
+      toast("请先填写提问范围", "error");
+      return;
+    }
+    state.generating = true;
+    const btn = document.getElementById("prep-generate");
+    if (btn) btn.disabled = true;
+    const panel = document.getElementById("progress-panel");
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在设想面试题");
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/draft`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, count }),
+      });
+      stopStageTimer();
+      state.prepComposer = null;
+      applyPrepPayload(data);
+      await loadSessions();
+      rerenderPrep();
+      toast("题目已生成，确认后才会分析", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "出题失败", "error");
+      if (btn) btn.disabled = false;
+    } finally {
+      state.generating = false;
+    }
+  }
+
+  async function onPrepAddStem(sessionId) {
+    if (state.generating) return;
+    const stems = currentPrepStems();
+    if (stems.length >= 8) {
+      toast("单批最多 8 道题", "error");
+      return;
+    }
+    stems.push("");
+    try {
+      if (state.prepDraftTimer) clearTimeout(state.prepDraftTimer);
+      await enqueuePrepDraft(sessionId, stems);
+      rerenderPrep();
+      const boxes = document.querySelectorAll(".prep-stem-input");
+      boxes[boxes.length - 1]?.focus();
+    } catch (e) {
+      toast(e.message || "没有加上这道题", "error");
+    }
+  }
+
+  function onPrepDeleteStem(sessionId, index) {
+    const stems = currentPrepStems();
+    const text = (stems[index] || "").trim();
+    const remove = async () => {
+      stems.splice(index, 1);
+      try {
+        if (state.prepDraftTimer) clearTimeout(state.prepDraftTimer);
+        await enqueuePrepDraft(sessionId, stems);
+        rerenderPrep();
+      } catch (e) {
+        toast(e.message || "删除失败", "error");
+      }
+    };
+    if (!text) {
+      remove();
+      return;
+    }
+    showWizardConfirm({
+      title: "删除这道待确认的题？",
+      message: "还没分析，删掉后不会进入已确认列表。",
+      confirmText: "删除",
+      onConfirm: remove,
+    });
+  }
+
+  function onPrepClearDraft(sessionId) {
+    showWizardConfirm({
+      title: "清空未确认题目？",
+      message: "已经确认过的题会保留。",
+      confirmText: "清空",
+      onConfirm: async () => {
+        try {
+          const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/draft`, { method: "DELETE" });
+          applyPrepPayload(data);
+          rerenderPrep();
+        } catch (e) {
+          toast(e.message || "清空失败", "error");
+        }
+      },
+    });
+  }
+
+  function onPrepConfirm(sessionId, draft) {
+    if (state.generating) return;
+    const stems = currentPrepStems().map((s) => s.trim());
+    const scope = currentPrepScope();
+    if (!scope) {
+      toast("请先填写提问范围", "error");
+      return;
+    }
+    if (!stems.length) {
+      toast("没有待确认的题目", "error");
+      return;
+    }
+    const empty = stems.map((s, i) => (s ? null : i + 1)).filter(Boolean);
+    if (empty.length) {
+      toast(`第 ${empty.join("、")} 题内容为空，请补齐或删除后再确认`, "error");
+      return;
+    }
+    const run = () => confirmPrepBatch(sessionId, stems, scope);
+    const original = (draft?.scope || "").trim();
+    if (original && original !== scope) {
+      showWizardConfirm({
+        title: "范围和出题时不一致",
+        message: "提问范围已经改过。建议先重新生成。仍要按当前题干分析吗？",
+        confirmText: "仍要分析",
+        onConfirm: run,
+      });
+      return;
+    }
+    run();
+  }
+
+  async function confirmPrepBatch(sessionId, stems, scope) {
+    if (state.generating) return;
+    await flushPrepThoughts(sessionId);
+    state.generating = true;
+    const before = new Set((state.detail?.prep?.questions || []).map((q) => q.id));
+    const btn = document.getElementById("prep-confirm");
+    if (btn) btn.disabled = true;
+    const panel = document.getElementById("progress-panel");
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在分析考察点和合理回答");
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stems, scope }),
+      });
+      stopStageTimer();
+      applyPrepPayload(data);
+      await loadSessions();
+      const added = (data.prep?.questions || []).find((q) => !before.has(q.id));
+      rerenderPrep(added?.id);
+      const failed = (data.prep?.questions || []).filter((q) => !before.has(q.id) && q.status === "failed");
+      if (failed.length) toast("有题目没有分析成功，可以单独重试", "error");
+      else toast("分析完成。合理回答先自己想一想，再点开。", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "分析失败", "error");
+      try {
+        const detail = await api(`/sessions/${encodeURIComponent(sessionId)}`);
+        state.detail = detail;
+        rerenderPrep();
+      } catch (_) {}
+    } finally {
+      state.generating = false;
+    }
+  }
+
+  async function togglePrepReveal(sessionId, qid, version, revealed) {
+    if (!version) return;
+    await flushPrepThoughts(sessionId);
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}/reveal`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version, revealed }),
+      });
+      applyPrepPayload(data);
+      rerenderPrep(qid);
+    } catch (e) {
+      toast(e.message || "没有切换显示", "error");
+    }
+  }
+
+  function schedulePrepThought(sessionId, qid, text) {
+    const q = (state.detail?.prep?.questions || []).find((item) => item.id === qid);
+    if (q) q.user_thought = text;
+    const key = `${sessionId}:${qid}`;
+    if (!state.prepThoughtTimers) state.prepThoughtTimers = {};
+    if (state.prepThoughtTimers[key]) clearTimeout(state.prepThoughtTimers[key]);
+    state.prepThoughtTimers[key] = setTimeout(() => {
+      flushPrepThought(sessionId, qid, text);
+    }, 500);
+  }
+
+  async function flushPrepThought(sessionId, qid, text) {
+    const key = `${sessionId}:${qid}`;
+    if (state.prepThoughtTimers?.[key]) {
+      clearTimeout(state.prepThoughtTimers[key]);
+      delete state.prepThoughtTimers[key];
+    }
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}/thought`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (state.detail?.prep && data.prep) {
+        const local = (state.detail.prep.questions || []).find((item) => item.id === qid);
+        const fresh = (data.prep.questions || []).find((item) => item.id === qid);
+        if (local && fresh) local.user_thought = fresh.user_thought;
+      }
+    } catch (e) {
+      toast(e.message || "思路没有保存", "error");
+    }
+  }
+
+  async function retryPrepQuestion(sessionId, qid) {
+    if (state.generating) return;
+    await flushPrepThoughts(sessionId);
+    state.generating = true;
+    const panel = document.getElementById("progress-panel");
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在重试这一题");
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}/retry`, {
+        method: "POST",
+      });
+      stopStageTimer();
+      applyPrepPayload(data);
+      await loadSessions();
+      const q = (data.prep?.questions || []).find((item) => item.id === qid);
+      if (q) state.selectedVersions[qid] = pickPrepVersion(q)?.version;
+      rerenderPrep(qid);
+      if (q && q.status === "failed") toast("这一题仍然没有分析成功", "error");
+      else toast("这一题已补上", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "重试失败", "error");
+    } finally {
+      state.generating = false;
+    }
+  }
+
+  async function revisePrepQuestion(sessionId, qid, version, feedback) {
+    const text = (feedback || "").trim();
+    if (!text) {
+      toast("请填写修改要求", "error");
+      return;
+    }
+    if (state.generating) return;
+    await flushPrepThoughts(sessionId);
+    state.generating = true;
+    const panel = document.getElementById("progress-panel");
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在修订合理回答");
+    try {
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}/revise`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback: text, base_version: version }),
+      });
+      stopStageTimer();
+      applyPrepPayload(data);
+      const q = (data.prep?.questions || []).find((item) => item.id === qid);
+      const latest = q && (q.versions || [])[q.versions.length - 1];
+      if (latest) state.selectedVersions[qid] = latest.version;
+      await loadSessions();
+      rerenderPrep(qid);
+      toast("已写成新版本。合理回答仍然先收着。", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "修订失败", "error");
+    } finally {
+      state.generating = false;
+    }
+  }
+
+  async function followupPrepQuestion(sessionId, qid, question) {
+    const text = (question || "").trim();
+    if (!text) {
+      toast("请写下追问题干", "error");
+      return;
+    }
+    if (state.generating) return;
+    await flushPrepThoughts(sessionId);
+    state.generating = true;
+    const panel = document.getElementById("progress-panel");
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在生成追问");
+    try {
+      const before = new Set((state.detail?.prep?.questions || []).map((q) => q.id));
+      const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}/followup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: text }),
+      });
+      stopStageTimer();
+      applyPrepPayload(data);
+      await loadSessions();
+      const added = (data.prep?.questions || []).find((q) => !before.has(q.id));
+      rerenderPrep(added?.id || qid);
+      toast("追问已生成。合理回答先自己想一想。", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "追问失败", "error");
+    } finally {
+      state.generating = false;
+    }
+  }
+
+  function childCountOf(qid) {
+    const questions = state.detail?.prep?.questions || [];
+    const byParent = {};
+    questions.forEach((q) => {
+      if (!q.parent_id) return;
+      if (!byParent[q.parent_id]) byParent[q.parent_id] = [];
+      byParent[q.parent_id].push(q.id);
+    });
+    let n = 0;
+    const stack = [...(byParent[qid] || [])];
+    const seen = new Set();
+    while (stack.length) {
+      const cur = stack.pop();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      n += 1;
+      stack.push(...(byParent[cur] || []));
+    }
+    return n;
+  }
+
+  function onPrepDeleteQuestion(sessionId, qid) {
+    const kids = childCountOf(qid);
+    const extra = kids ? `会同时删除它的 ${kids} 道追问。` : "";
+    showWizardConfirm({
+      title: `删除 ${qid}？`,
+      message: `${extra}剩下的题编号不会重排。`.trim(),
+      confirmText: "删除",
+      onConfirm: async () => {
+        try {
+          await flushPrepThoughts(sessionId);
+          const data = await api(`/sessions/${encodeURIComponent(sessionId)}/prep/questions/${encodeURIComponent(qid)}`, {
+            method: "DELETE",
+          });
+          applyPrepPayload(data);
+          await loadSessions();
+          rerenderPrep();
+        } catch (e) {
+          toast(e.message || "删除失败", "error");
+        }
+      },
+    });
+  }
+
+  async function downloadPrepExport(sessionId, position) {
+    try {
+      const res = await fetch(`${API}/sessions/${encodeURIComponent(sessionId)}/prep/export`);
+      if (!res.ok) {
+        let detail = `下载失败 HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          detail = j.detail || detail;
+        } catch (_) {}
+        throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      }
+      const blob = await res.blob();
+      const safePos = String(position || "未命名").replace(/[\\/:*?"<>|]/g, "");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `面试准备-${safePos}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(a.href);
+    } catch (e) {
+      toast(e.message || "下载失败", "error");
+    }
+  }
+
+  function showPrepNewView() {
+    state.activeId = null;
+    state.detail = null;
+    state.live = null;
+    state.prepComposer = null;
+    renderSessionList();
+    els.topbarTitle.textContent = "开始一次面试准备";
+    els.topbarActions.innerHTML = "";
+    els.workspace.innerHTML = `
+      <div class="hero-compose panel">
+        <h2 class="brand-hero">面试准备</h2>
+        <p class="lead">上传简历和岗位，用自己的话划定出题范围。先确认题干，再看考察点；合理回答默认收起，想完再点开对照。</p>
+
+        <div class="field-block">
+          <label for="session-title">会话标题（可选）</label>
+          <input type="text" id="session-title" placeholder="例如：某厂产品岗准备" maxlength="200" />
+        </div>
+
+        <div class="field-block">
+          <label for="session-position">面试岗位 <span class="req">*</span></label>
+          <div class="hint">必填。用来约束出题和考察点。</div>
+          <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
+        </div>
+
+        <form id="prep-form" class="upload-grid" autocomplete="off">
+          <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
+            <label>简历（必填）</label>
+            <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
+            <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+            <div class="file-name" id="name-resume"></div>
+          </div>
+        </form>
+
+        <div class="field-block resume-notes-block" id="resume-notes-block">
+          <label for="resume-notes">简历注释（可选）</label>
+          <div class="hint">补充项目背景、指标口径等。提交后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
+          <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…"></textarea>
+          <div class="notes-history" id="notes-history">
+            <div class="notes-history-head">历史注释</div>
+            <div class="notes-history-list" id="notes-history-list">
+              <div class="notes-history-empty">加载中…</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label>岗位 JD（可选）</label>
+          <div class="hint">二选一：粘贴纯文本，或上传 .docx。</div>
+          <div class="mode-toggle" id="jd-mode-toggle" role="group" aria-label="岗位 JD 输入方式">
+            <button type="button" class="mode-btn active" data-jd-mode="text">粘贴文本</button>
+            <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
+          </div>
+          <div id="jd-panel-text" class="jd-panel">
+            <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
+          </div>
+          <div id="jd-panel-file" class="jd-panel" hidden>
+            <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
+              <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+              <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+              <div class="file-name" id="name-jd"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label for="prep-scope">提问范围 <span class="req">*</span></label>
+          <div class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</div>
+          <textarea id="prep-scope" rows="3" placeholder="针对简历中的某项目提问"></textarea>
+          <div class="prep-count-row">
+            <label for="prep-count">本次出题数量</label>
+            <select id="prep-count">
+              <option value="1">1 道</option>
+              <option value="2">2 道</option>
+              <option value="3" selected>3 道</option>
+              <option value="4">4 道</option>
+              <option value="5">5 道</option>
+            </select>
+          </div>
+        </div>
+
+        <p class="privacy-note">本服务不脱敏。结果保存在本机 data/sessions。合理回答在你点开之前不会直接摊在页面上。</p>
+        <div class="form-actions">
+          <button type="button" class="btn-primary" id="btn-prep-submit">生成面试题</button>
+        </div>
+        <div class="progress-panel" id="progress-panel">
+          <div id="progress-label">准备中…</div>
+        </div>
+      </div>`;
+
+    const resumeInput = document.getElementById("file-resume");
+    const jdInput = document.getElementById("file-jd");
+    resumeInput.addEventListener("change", () => {
+      document.getElementById("name-resume").textContent = resumeInput.files[0]?.name || "";
+    });
+    jdInput.addEventListener("change", () => {
+      document.getElementById("name-jd").textContent = jdInput.files[0]?.name || "";
+    });
+    setupDrop(document.querySelector('[data-drop="resume"]'), resumeInput, document.getElementById("name-resume"), [".pdf", ".docx"]);
+    setupDrop(document.querySelector('[data-drop="jd"]'), jdInput, document.getElementById("name-jd"), [".docx"]);
+
+    state.jdMode = "text";
+    document.querySelectorAll("#jd-mode-toggle .mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.jdMode;
+        state.jdMode = mode;
+        document.querySelectorAll("#jd-mode-toggle .mode-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.jdMode === mode);
+        });
+        document.getElementById("jd-panel-text").hidden = mode !== "text";
+        document.getElementById("jd-panel-file").hidden = mode !== "file";
+        if (mode === "text") {
+          jdInput.value = "";
+          document.getElementById("name-jd").textContent = "";
+        } else {
+          const ta = document.getElementById("job-description");
+          if (ta) ta.value = "";
+        }
+      });
+    });
+    bindAutosizeTextarea(document.getElementById("resume-notes"), 36);
+    bindAutosizeTextarea(document.getElementById("job-description"), 36);
+    bindAutosizeTextarea(document.getElementById("prep-scope"), 72);
+    document.getElementById("btn-prep-submit").onclick = () => startPrep();
+    loadResumeNotesHistory();
+  }
+
+  async function startPrep() {
+    if (state.generating) return;
+    const position = document.getElementById("session-position")?.value?.trim() || "";
+    const resume = document.getElementById("file-resume")?.files?.[0];
+    const resumeNotes = document.getElementById("resume-notes")?.value?.trim() || "";
+    const jdMode = state.jdMode || "text";
+    const jdFile = jdMode === "file" ? document.getElementById("file-jd")?.files?.[0] : null;
+    const jdText = jdMode === "text" ? document.getElementById("job-description")?.value?.trim() || "" : "";
+    const title = document.getElementById("session-title")?.value?.trim() || "";
+    const scope = document.getElementById("prep-scope")?.value?.trim() || "";
+    const count = Number(document.getElementById("prep-count")?.value || 3);
+    if (!position) {
+      toast("请填写面试岗位", "error");
+      return;
+    }
+    if (!resume) {
+      toast("请上传简历（.pdf / .docx）", "error");
+      return;
+    }
+    if (!scope) {
+      toast("请先填写提问范围", "error");
+      return;
+    }
+    if (!(count >= 1 && count <= 5)) {
+      toast("出题数量需在 1 到 5 之间", "error");
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append("position", position);
+    fd.append("resume", resume);
+    if (resumeNotes) fd.append("resume_notes", resumeNotes);
+    if (jdText) fd.append("job_description", jdText);
+    if (jdFile) fd.append("jd_file", jdFile);
+    if (title) fd.append("title", title);
+
+    state.generating = true;
+    state.prepComposer = { scope, count };
+    const btn = document.getElementById("btn-prep-submit");
+    const panel = document.getElementById("progress-panel");
+    if (btn) btn.disabled = true;
+    if (panel) panel.classList.add("visible");
+    startStageTimer("正在读取简历");
+    let sessionId = "";
+    try {
+      const res = await fetch(`${API}/sessions/prep/start`, { method: "POST", body: fd });
+      const started = await res.json();
+      if (!res.ok) throw new Error(started.detail || `HTTP ${res.status}`);
+      sessionId = started.session_id;
+      stopStageTimer();
+      startStageTimer("正在设想面试题");
+      await api(`/sessions/${encodeURIComponent(sessionId)}/prep/draft`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, count }),
+      });
+      stopStageTimer();
+      state.prepComposer = null;
+      await loadSessions();
+      await openSession(sessionId);
+      toast("题目已生成，确认后才会分析", "ok");
+    } catch (e) {
+      stopStageTimer();
+      toast(e.message || "准备失败", "error");
+      const lab = document.getElementById("progress-label");
+      if (lab) lab.textContent = `失败：${e.message || "准备失败"}`;
+      if (sessionId) {
+        try {
+          await openSession(sessionId);
+        } catch (_) {}
+      } else if (btn) {
+        btn.disabled = false;
+      }
+    } finally {
+      state.generating = false;
+    }
+  }
+
   // ---------- boot ----------
 
   els.btnNew.addEventListener("click", () => {
     showNewView();
+    closeSidebarOnMobile();
+  });
+  els.btnPrep?.addEventListener("click", () => {
+    showPrepNewView();
     closeSidebarOnMobile();
   });
   els.btnSettings?.addEventListener("click", () => {
