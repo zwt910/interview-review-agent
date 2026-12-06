@@ -2,6 +2,8 @@
 
 真实面试复盘工作台：上传对话与岗位（可选简历/注释/JD）→ 三步文本澄清 → 逐题分析 → 报告与单题多版本修订；可打成 **Windows 绿色版独立窗口**，也可源码用本地 Web；历史会话可回看且不重复调用模型。
 
+新人用户请先阅读根目录 [`使用说明.md`](使用说明.md)。
+
 | 文档 | 用途 |
 |------|------|
 | `docs/产品规格.md` | 当前生效的能力与规则（维护真相源） |
@@ -52,7 +54,12 @@ main.py                  # CLI
 powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 ```
 
-产物在 `dist\InterviewReview\`：整夹拷贝即可。对方双击 `InterviewReview.exe`，在侧边栏底部「设置」填写 API Key 等后使用。无需安装 Python。
+产物：
+
+- 文件夹：`dist\InterviewReview\`（内含 `InterviewReview.exe`）
+- 压缩包：`dist\InterviewReview-vX.Y.Z-win64.zip`（版本见 `packaging\VERSION`）
+
+把 **zip**（或整个文件夹）发给对方即可：解压后双击 `InterviewReview.exe`，在侧边栏底部「设置」填写**自己的** API Key。无需安装 Python。包内为空白设置模板，不含构建者的密钥、会话或日志。每人建议单独一份文件夹；填过 Key 的目录不要再转发。未签名时 Windows / SmartScreen 可能提示拦截，选「仍要运行」即可。
 
 ### B. 源码开发
 
