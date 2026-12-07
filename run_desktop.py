@@ -121,15 +121,36 @@ def _copy_text_win32(text: str) -> None:
         user32.CloseClipboard()
 
 
+def _default_downloads_dir() -> Path:
+    home = Path.home()
+    for name in ("Downloads", "下载"):
+        p = home / name
+        if p.is_dir():
+            return p
+    return home
+
+
+def _unique_export_path(path: Path) -> Path:
+    """同名则在文件名后加（1）、（2）…（不含扩展名）。"""
+    if not path.exists():
+        return path
+    stem, suffix = path.stem, path.suffix
+    n = 1
+    while True:
+        candidate = path.with_name(f"{stem}（{n}）{suffix}")
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
 class _DesktopJsApi:
-    """供页面调用的桌面桥：把正文写入系统剪贴板。"""
+    """供页面调用的桌面桥：剪贴板、选目录、按路径写文件（同名自动改名）。"""
 
     def copy_text(self, text: str) -> dict:
         try:
             if sys.platform == "win32":
                 _copy_text_win32(str(text or ""))
             else:
-                # 非 Windows 桌面极少用；尽量走 tk 剪贴板
                 import tkinter as tk
 
                 root = tk.Tk()
@@ -139,6 +160,52 @@ class _DesktopJsApi:
                 root.update()
                 root.destroy()
             return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def get_downloads_dir(self) -> dict:
+        try:
+            return {"ok": True, "path": str(_default_downloads_dir())}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def pick_directory(self, initial: str = "") -> dict:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            init = (initial or "").strip() or str(_default_downloads_dir())
+            chosen = filedialog.askdirectory(initialdir=init, mustexist=True)
+            root.destroy()
+            if not chosen:
+                return {"ok": False, "cancelled": True}
+            return {"ok": True, "path": str(Path(chosen))}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def save_text_file(self, directory: str, filename: str, content: str) -> dict:
+        """写入 UTF-8 文本；若目标已存在则自动改名为 name（1）.ext。"""
+        try:
+            folder = Path(str(directory or "").strip())
+            if not folder.is_absolute():
+                return {"ok": False, "error": "请提供绝对路径目录"}
+            folder.mkdir(parents=True, exist_ok=True)
+            raw_name = Path(str(filename or "导出.md").strip()).name
+            if not raw_name:
+                raw_name = "导出.md"
+            # 去掉路径穿越
+            safe = raw_name.replace("\\", "_").replace("/", "_")
+            target = _unique_export_path(folder / safe)
+            target.write_text(str(content or ""), encoding="utf-8")
+            return {
+                "ok": True,
+                "path": str(target),
+                "directory": str(target.parent),
+                "filename": target.name,
+            }
         except Exception as e:
             return {"ok": False, "error": str(e)}
 

@@ -29,12 +29,15 @@ PROMPT_FILES = {
     "context_compress_resume": "context_compress_resume.txt",
     "context_compress_jd": "context_compress_jd.txt",
     "context_compress_notes": "context_compress_notes.txt",
-    # 逐题分析两步串行（考察点 → 不妥之处+改进回答）
+    # 逐题分析三步串行（考察点 → 题型分类 → 不妥之处+改进回答）
     "qa_assessment": "qa_assessment.txt",
     "qa_assessment_with_jd": "qa_assessment_with_jd.txt",
+    "qa_classify": "qa_classify.txt",
     "qa_critique_improve": "qa_critique_improve.txt",
     "qa_critique_improve_with_jd": "qa_critique_improve_with_jd.txt",
     "qa_revise": "qa_revise.txt",
+    # 8 类回答模板池（程序按题型切分）
+    "qa_answer_templates": "qa_answer_templates.txt",
     # 自由设问（自拟题：考察点 + 建议回答）
     "free_ask_prepare": "free_ask_prepare.txt",
     "free_ask_revise": "free_ask_revise.txt",
@@ -61,3 +64,63 @@ def render_prompt(name: str, **kwargs: str) -> str:
     for key, value in kwargs.items():
         text = text.replace("{{" + key + "}}", value if value is not None else "")
     return text
+
+
+# —— 8 类题型标准名（分类提示词与模板池共用） ——
+
+QUESTION_TYPES = [
+    "行为/经历题",
+    "专业/技术题",
+    "动机/匹配题",
+    "情景/假设题",
+    "观点/开放题",
+    "压力/短板题",
+    "自我认知/复盘题",
+    "反问/收尾题",
+]
+
+_DEFAULT_QUESTION_TYPE = "行为/经历题"
+
+_ANSWER_TEMPLATES_CACHE: dict[str, str] | None = None
+
+
+def _answer_templates() -> dict[str, str]:
+    """解析模板池文件，返回 {题型名: 对应节正文}。支持「标题独占一行」或「标题+内容同行」。"""
+    global _ANSWER_TEMPLATES_CACHE
+    if _ANSWER_TEMPLATES_CACHE is not None:
+        return _ANSWER_TEMPLATES_CACHE
+    text = load_prompt("qa_answer_templates")
+    result: dict[str, str] = {}
+    current: str | None = None
+    buf: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matched = next((n for n in QUESTION_TYPES if stripped.startswith(f"【{n}】")), None)
+        if matched is not None:
+            if current is not None:
+                result[current] = "\n".join(buf).strip()
+            current = matched
+            # 标题之后同行的剩余内容作为正文开头
+            marker = f"【{matched}】"
+            remainder = stripped[len(marker):].strip()
+            buf = [remainder] if remainder else []
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        result[current] = "\n".join(buf).strip()
+    _ANSWER_TEMPLATES_CACHE = result
+    return result
+
+
+def normalize_question_type(raw: str) -> str:
+    """归一化分类输出文本为 8 类标准名之一；未命中兜底「行为/经历题」。"""
+    text = (raw or "").strip()
+    return next((n for n in QUESTION_TYPES if n in text), _DEFAULT_QUESTION_TYPE)
+
+
+def get_answer_template(question_type: str) -> str:
+    """按题型返回对应回答模板正文；未命中兜底「行为/经历题」。"""
+    name = normalize_question_type(question_type)
+    return _answer_templates().get(name, _answer_templates().get(_DEFAULT_QUESTION_TYPE, ""))

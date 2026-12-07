@@ -62,9 +62,21 @@ class StageSetting(BaseModel):
     max_tokens: FieldSetting = Field(default_factory=FieldSetting)
 
 
+class ExportSettings(BaseModel):
+    """导出/下载偏好（桌面写盘；浏览器无写盘权限时仅作提示与文件名）。"""
+
+    # 默认保存目录；空则首次用系统下载文件夹
+    download_dir: str = ""
+    # 每次下载前弹出路径/文件名确认
+    ask_before_download: bool = True
+    # 最近一次成功保存的目录（用于下次默认）
+    last_download_dir: str = ""
+
+
 class UserSettingsFile(BaseModel):
     version: int = 1
     stages: dict[str, StageSetting] = Field(default_factory=dict)
+    export: ExportSettings = Field(default_factory=ExportSettings)
 
 
 def settings_path() -> Path:
@@ -87,7 +99,7 @@ def default_settings() -> UserSettingsFile:
             temperature=FieldSetting(mode="value", value=""),
             max_tokens=FieldSetting(mode="value", value=""),
         )
-    return UserSettingsFile(version=1, stages=stages)
+    return UserSettingsFile(version=1, stages=stages, export=ExportSettings())
 
 
 def _ensure_stage(data: UserSettingsFile, stage: str) -> StageSetting:
@@ -209,9 +221,12 @@ def settings_public_dict() -> dict[str, Any]:
     data = load_user_settings()
     for name in STAGES:
         _ensure_stage(data, name)
+    if data.export is None:
+        data.export = ExportSettings()
     return {
         "path": str(settings_path()),
         "stages": {k: data.stages[k].model_dump() for k in STAGES},
+        "export": data.export.model_dump(),
         "meta": {
             "stage_labels": STAGE_LABELS,
             "fields": list(STAGE_FIELDS),
@@ -224,7 +239,7 @@ def settings_public_dict() -> dict[str, Any]:
 
 
 def apply_settings_payload(payload: dict[str, Any]) -> UserSettingsFile:
-    """校验并保存前端提交的 stages。"""
+    """校验并保存前端提交的 stages / export。"""
     stages_raw = payload.get("stages") or {}
     current = deepcopy(load_user_settings())
     for name in STAGES:
@@ -248,6 +263,16 @@ def apply_settings_payload(payload: dict[str, Any]) -> UserSettingsFile:
                     env_name=str(item.get("env_name") or ""),
                 ),
             )
+    export_raw = payload.get("export")
+    if isinstance(export_raw, dict):
+        cur = current.export or ExportSettings()
+        if "download_dir" in export_raw:
+            cur.download_dir = str(export_raw.get("download_dir") or "").strip()
+        if "ask_before_download" in export_raw:
+            cur.ask_before_download = bool(export_raw.get("ask_before_download"))
+        if "last_download_dir" in export_raw:
+            cur.last_download_dir = str(export_raw.get("last_download_dir") or "").strip()
+        current.export = cur
     return save_user_settings(current)
 
 

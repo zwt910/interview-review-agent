@@ -1,9 +1,10 @@
 """
 FR5 — 逐题分析。
 
-每题两次串行调用大模型（省 token）：
+每题三次串行调用大模型（省 token）：
 1) 精简上下文，只析考察点（不含原答、不含简历全文）；
-2) 压缩简历 + 考察点 + 原答，一次输出「不妥之处」与「改进回答」。
+2) 轻量题型分类（8 类之一）；
+3) 压缩简历 + 考察点 + 原答 + 该题型回答模板，一次输出「不妥之处」与「改进回答」。
 「原文回答」段直接使用候选人原答。
 """
 
@@ -17,7 +18,7 @@ from datetime import datetime
 from typing import Optional
 
 from config.llm_config import get_llm_config_analysis, get_settings
-from prompts import render_prompt
+from prompts import get_answer_template, normalize_question_type, render_prompt
 from src.llm.client import LLMClient, get_llm_client_for
 from src.models.schemas import AnalysisResult, QAItem, ResumeSummary
 from src.services.context_compress import format_compressed_notes_block
@@ -179,7 +180,7 @@ async def _analyze_one(
     client: LLMClient,
     semaphore: asyncio.Semaphore,
 ) -> AnalysisResult:
-    """单题两步串行分析；job_description / resume_notes 应为会话级语义压缩后的 JSON 字符串。"""
+    """单题三步串行分析；job_description / resume_notes 应为会话级语义压缩后的 JSON 字符串。"""
     pos = position or "待确认"
     jd_full = (job_description or "").strip()
     notes_json = (resume_notes or "").strip()
@@ -207,13 +208,34 @@ async def _analyze_one(
             if not assessment:
                 raise ValueError("第一步未能解析出问题考察点")
             logger.info(
-                with_ctx("题目 %s 分析步骤1/2 考察点完成 chars=%s prompt_chars≈%s"),
+                with_ctx("题目 %s 分析步骤1/3 考察点完成 chars=%s prompt_chars≈%s"),
                 qa.id,
                 len(assessment),
                 len(p1),
             )
 
-            # —— 第二步：不妥之处 + 改进回答（语义压缩简历/注释/JD + 考察点 + 原答）——
+            # —— 第二步：题型分类（轻量，只输出类别名）——
+            jdc = _clip_text(jd_full, _JD_STEP1_FUSE)
+            jd_classify_block = f"\n【岗位 JD（语义压缩 JSON）】\n{jdc}\n" if jdc else ""
+            p1_5 = render_prompt(
+                "qa_classify",
+                position=pos,
+                question=qa.question,
+                job_description_block=jd_classify_block,
+            )
+            raw1_5 = await client.achat(
+                p1_5,
+                system="你是面试题型分类助手，只输出 8 类题型名之一。",
+                max_tokens=64,
+            )
+            question_type = normalize_question_type(raw1_5 or "")
+            logger.info(
+                with_ctx("题目 %s 分析步骤2/3 题型分类完成 type=%s"),
+                qa.id,
+                question_type,
+            )
+
+            # —— 第三步：不妥之处 + 改进回答（语义压缩简历/注释/JD + 考察点 + 原答 + 题型模板）——
             jd2 = _clip_text(jd_full, _JD_STEP2_FUSE)
             has_jd2 = bool(jd2)
             notes_block = format_compressed_notes_block(_clip_text(notes_json, _NOTES_STEP2_FUSE))
@@ -226,6 +248,7 @@ async def _analyze_one(
                 question=qa.question,
                 answer=qa.answer,
                 assessment_point=assessment,
+                question_type_template=get_answer_template(question_type),
             )
             raw2 = await client.achat(
                 p2,
@@ -249,10 +272,10 @@ async def _analyze_one(
             if not issues and issues_raw.strip():
                 issues = [issues_raw.strip()]
             if not improved:
-                raise ValueError("第二步未能解析出改进回答")
+                raise ValueError("第三步未能解析出改进回答")
             logger.info(
                 with_ctx(
-                    "题目 %s 分析步骤2/2 不妥+改进完成 issues=%s improved_chars=%s prompt_chars≈%s"
+                    "题目 %s 分析步骤3/3 不妥+改进完成 issues=%s improved_chars=%s prompt_chars≈%s"
                 ),
                 qa.id,
                 len(issues),
@@ -278,6 +301,7 @@ async def _analyze_one(
                 original_answer=original,
                 issues=issues,
                 improved_answer=improved,
+                question_type=question_type,
                 resume_refs=refs,
                 position=pos,
                 raw_markdown=md,
@@ -490,6 +514,8 @@ async def revise_one(
 
     pos = position or "待确认"
     previous_improved = (base_analysis.improved_answer or "").strip() or "_（空）_"
+    # 题型复用基版；旧数据缺省时兜底「行为/经历题」，不额外分类
+    question_type = base_analysis.question_type or ""
 
     prompt = render_prompt(
         "qa_revise",
@@ -502,6 +528,7 @@ async def revise_one(
         assessment_point=assessment,
         previous_improved_answer=previous_improved,
         user_feedback=feedback,
+        question_type_template=get_answer_template(question_type),
     )
 
     logger.info(
@@ -541,6 +568,7 @@ async def revise_one(
             original_answer=original,
             issues=issues,
             improved_answer=improved,
+            question_type=question_type,
             resume_refs=[a or b for a, b in resume_refs],
             position=pos,
             raw_markdown=md,

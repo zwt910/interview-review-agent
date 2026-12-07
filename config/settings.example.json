@@ -22,5 +22,10 @@
       "temperature": { "mode": "value", "value": "", "env_name": "" },
       "max_tokens": { "mode": "value", "value": "", "env_name": "" }
     }
+  },
+  "export": {
+    "download_dir": "",
+    "ask_before_download": true,
+    "last_download_dir": ""
   }
 }

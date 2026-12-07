@@ -98,6 +98,8 @@ class AnalysisResult(BaseModel):
     original_answer: str = ""
     issues: list[str] = Field(default_factory=list)
     improved_answer: str = ""
+    # 题型分类（8 类标准名之一；旧数据缺省为空串）
+    question_type: str = ""
     resume_refs: list[str] = Field(default_factory=list)
     position: str = "待确认"
     # 解析失败时保留模型原文，便于降级展示

@@ -692,9 +692,19 @@ async def get_session_artifact(session_id: str, name: str):
         raise HTTPException(status_code=404, detail=str(e)) from e
 
     if name.endswith(".md"):
-        return FileResponse(path, media_type="text/markdown; charset=utf-8", filename=name)
+        return FileResponse(
+            path,
+            media_type="text/markdown; charset=utf-8",
+            filename=name,
+            content_disposition_type="attachment",
+        )
     if name.endswith(".json"):
-        return FileResponse(path, media_type="application/json; charset=utf-8", filename=name)
+        return FileResponse(
+            path,
+            media_type="application/json; charset=utf-8",
+            filename=name,
+            content_disposition_type="attachment",
+        )
     return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
 
 

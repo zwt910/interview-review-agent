@@ -48,6 +48,11 @@
     stageTimerId: null,
     stageStep: null,
     prepComposer: null,
+    exportPrefs: {
+      download_dir: "",
+      ask_before_download: true,
+      last_download_dir: "",
+    },
   };
 
   function groupAnalysesByQa(analyses) {
@@ -792,10 +797,12 @@
     els.topbarTitle.textContent = vm.title || "会话详情";
     els.topbarActions.innerHTML = `
       <button type="button" class="btn-secondary" id="act-rename">重命名</button>
-      <a class="btn-secondary" href="${API}/sessions/${encodeURIComponent(vm.sessionId)}/artifacts/interview_review.md" download="interview_review.md">下载报告</a>
+      <button type="button" class="btn-secondary" id="act-download-review">下载报告</button>
       <button type="button" class="btn-danger" id="act-delete">删除</button>
     `;
     document.getElementById("act-rename").onclick = () => renameActive();
+    document.getElementById("act-download-review").onclick = () =>
+      downloadReviewExport(vm.sessionId, vm.title, vm.reviewMd);
     document.getElementById("act-delete").onclick = () => deleteActive();
 
     const completed = vm.completedCount || 0;
@@ -2660,6 +2667,8 @@
       if (state.live?.done && state.live.sessionId) {
         stopStageTimer();
         toast("生成完成", "ok");
+        // 再拉一次列表，确保侧边栏从「逐题分析中」变为「已完成」
+        await loadSessions();
         await openSession(state.live.sessionId);
       }
     } catch (e) {
@@ -2797,6 +2806,23 @@
       state.live.reviewMd = data.interview_review_md || "";
       state.live.warnings = data.warnings || [];
       state.live.title = data.title || state.live.title;
+      // 侧边栏列表用 state.sessions；分析中途只刷过一次，完成时须把状态收口为已完成
+      const sid = state.live.sessionId || data.session_id;
+      if (sid) {
+        const i = state.sessions.findIndex((s) => s.session_id === sid);
+        if (i >= 0) {
+          state.sessions[i] = {
+            ...state.sessions[i],
+            status: "completed",
+            workflow_step: "done",
+            title: data.title || state.sessions[i].title,
+            qa_count: data.qa_count ?? state.sessions[i].qa_count,
+            analysis_success_count:
+              data.analysis_success_count ?? state.sessions[i].analysis_success_count,
+          };
+          renderSessionList();
+        }
+      }
       setProgressUI(4, "正在合并结果", false);
       onEnterResult();
     } else if (type === "error") {
@@ -2859,6 +2885,21 @@
       </div>`;
   }
 
+  function normalizeExportPrefs(raw) {
+    const src = raw || {};
+    return {
+      download_dir: src.download_dir != null ? String(src.download_dir) : "",
+      ask_before_download: src.ask_before_download !== false,
+      last_download_dir:
+        src.last_download_dir != null ? String(src.last_download_dir) : "",
+    };
+  }
+
+  function applyExportPrefs(raw) {
+    state.exportPrefs = normalizeExportPrefs(raw);
+    return state.exportPrefs;
+  }
+
   function collectSettingsFromDom() {
     const stages = normalizeStages(state._settingsDraft || {});
     SETTINGS_STAGES.forEach(({ id: stageId }) => {
@@ -2880,7 +2921,15 @@
       });
     });
     state._settingsDraft = stages;
-    return { stages };
+    const dirEl = document.getElementById("settings-download-dir");
+    const askEl = document.getElementById("settings-ask-before-download");
+    const exportPrefs = normalizeExportPrefs({
+      ...(state.exportPrefs || {}),
+      download_dir: dirEl ? dirEl.value.trim() : state.exportPrefs?.download_dir || "",
+      ask_before_download: askEl ? !!askEl.checked : state.exportPrefs?.ask_before_download !== false,
+    });
+    state.exportPrefs = exportPrefs;
+    return { stages, export: exportPrefs };
   }
 
   function bindSettingsInteractions() {
@@ -2891,7 +2940,7 @@
         const mode = btn.getAttribute("data-mode-set");
         const snap = collectSettingsFromDom();
         snap.stages[stageId][fieldId].mode = mode === "env" ? "env" : "value";
-        paintSettingsForm(snap.stages, state._settingsPath || "");
+        paintSettingsForm(snap.stages, state._settingsPath || "", state.exportPrefs);
       });
     });
     els.workspace.querySelectorAll(".settings-key-toggle").forEach((btn) => {
@@ -2904,6 +2953,24 @@
         btn.textContent = show ? "隐藏" : "显示";
       });
     });
+    document.getElementById("btn-pick-download-dir")?.addEventListener("click", async () => {
+      const input = document.getElementById("settings-download-dir");
+      const apiBridge = desktopApi();
+      if (!apiBridge?.pick_directory) {
+        toast("当前环境不支持选择文件夹", "error");
+        return;
+      }
+      try {
+        const res = await Promise.resolve(
+          apiBridge.pick_directory((input && input.value) || "")
+        );
+        if (res && res.cancelled) return;
+        if (!res || !res.ok) throw new Error((res && res.error) || "选择失败");
+        if (input) input.value = res.path || "";
+      } catch (e) {
+        toast(e.message || "选择文件夹失败", "error");
+      }
+    });
     document.getElementById("btn-settings-save")?.addEventListener("click", async () => {
       const payload = collectSettingsFromDom();
       const saveBtn = document.getElementById("btn-settings-save");
@@ -2915,8 +2982,9 @@
           body: JSON.stringify(payload),
         });
         state._settingsPath = data.path || state._settingsPath;
+        applyExportPrefs(data.export);
         toast("设置已保存，立即生效", "ok");
-        paintSettingsForm(normalizeStages(data.stages), data.path || "");
+        paintSettingsForm(normalizeStages(data.stages), data.path || "", data.export);
       } catch (e) {
         toast(e.message || "保存失败", "error");
       } finally {
@@ -2928,9 +2996,10 @@
     });
   }
 
-  function paintSettingsForm(stages, path) {
+  function paintSettingsForm(stages, path, exportPrefs) {
     state._settingsPath = path || "";
     state._settingsDraft = stages;
+    const exp = applyExportPrefs(exportPrefs || state.exportPrefs);
     els.topbarTitle.textContent = "设置";
     els.topbarActions.innerHTML = "";
     const stageHtml = SETTINGS_STAGES.map(({ id, label }) => {
@@ -2939,11 +3008,27 @@
       ).join("");
       return `<section class="settings-stage"><h3>${escapeHtml(label)}</h3>${fields}</section>`;
     }).join("");
+    const desktop = isDesktopBridge();
     els.workspace.innerHTML = `
       <div class="panel settings-page">
         <p class="settings-intro">按环节配置大模型连接信息。每个字段可选手填明文，或填写环境变量名由软件读取。保存后立即生效，无需重启。</p>
         ${path ? `<p class="settings-path">配置文件：${escapeHtml(path)}</p>` : ""}
         ${stageHtml}
+        <section class="settings-stage" aria-label="下载与导出">
+          <h3>下载与导出</h3>
+          <p class="settings-hint" style="margin-top:0">默认保存目录可改；开启「每次下载前询问」后，下载报告/准备材料前会弹出路径确认。同名文件自动加（1）（2）。</p>
+          <div class="settings-field">
+            <div class="settings-field-label"><span>默认下载目录</span></div>
+            <div class="settings-key-row">
+              <input type="text" id="settings-download-dir" placeholder="${desktop ? "留空则使用系统下载文件夹" : "浏览器模式通常无法指定目录，将使用浏览器下载"}" value="${escapeHtml(exp.download_dir || "")}" />
+              ${desktop ? `<button type="button" class="btn-secondary" id="btn-pick-download-dir">浏览</button>` : ""}
+            </div>
+          </div>
+          <label class="settings-check">
+            <input type="checkbox" id="settings-ask-before-download" ${exp.ask_before_download ? "checked" : ""} />
+            <span>每次下载前询问保存位置</span>
+          </label>
+        </section>
         <div class="settings-actions">
           <button type="button" class="btn-primary" id="btn-settings-save">保存</button>
           <button type="button" class="btn-ghost" id="btn-settings-back">返回</button>
@@ -2960,7 +3045,8 @@
     closeSidebarOnMobile();
     try {
       const data = await api("/settings");
-      paintSettingsForm(normalizeStages(data.stages), data.path || "");
+      applyExportPrefs(data.export);
+      paintSettingsForm(normalizeStages(data.stages), data.path || "", data.export);
     } catch (e) {
       els.workspace.innerHTML = `<div class="panel empty-state">无法加载设置：${escapeHtml(e.message || String(e))}</div>`;
       toast(e.message || "无法加载设置", "error");
@@ -3778,29 +3864,282 @@
     });
   }
 
-  async function downloadPrepExport(sessionId, position) {
+  function isDesktopBridge() {
+    return !!(window.pywebview && window.pywebview.api);
+  }
+
+  function desktopApi() {
+    return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(a.href);
+  }
+
+  function safeDownloadName(name, fallback) {
+    const raw = String(name || "").trim() || fallback;
+    return raw.replace(/[\\/:*?"<>|]/g, "").slice(0, 80) || fallback;
+  }
+
+  async function ensureExportPrefs() {
+    if (state._exportPrefsLoaded) return state.exportPrefs;
     try {
-      const res = await fetch(`${API}/sessions/${encodeURIComponent(sessionId)}/prep/export`);
-      if (!res.ok) {
+      const data = await api("/settings");
+      applyExportPrefs(data.export);
+      state._exportPrefsLoaded = true;
+    } catch (_) {
+      applyExportPrefs(state.exportPrefs || {});
+      state._exportPrefsLoaded = true;
+    }
+    return state.exportPrefs;
+  }
+
+  async function rememberLastDownloadDir(dir) {
+    const path = String(dir || "").trim();
+    if (!path) return;
+    const prefs = normalizeExportPrefs({
+      ...(state.exportPrefs || {}),
+      last_download_dir: path,
+    });
+    state.exportPrefs = prefs;
+    try {
+      await api("/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ export: { last_download_dir: path } }),
+      });
+    } catch (_) {
+      /* 记住目录失败不阻断下载成功提示 */
+    }
+  }
+
+  async function resolveDefaultDownloadDir() {
+    const prefs = await ensureExportPrefs();
+    const configured = (prefs.download_dir || "").trim();
+    if (configured) return configured;
+    const last = (prefs.last_download_dir || "").trim();
+    if (last) return last;
+    const apiBridge = desktopApi();
+    if (apiBridge?.get_downloads_dir) {
+      try {
+        const res = await Promise.resolve(apiBridge.get_downloads_dir());
+        if (res && res.ok && res.path) return res.path;
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function showDownloadProgress(label) {
+    let host = document.getElementById("download-progress-host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "download-progress-host";
+      host.className = "download-progress-host";
+      document.body.appendChild(host);
+    }
+    host.hidden = false;
+    host.innerHTML = `
+      <div class="download-progress-card" role="status" aria-live="polite">
+        <div class="download-progress-label">${escapeHtml(label || "正在保存…")}</div>
+        <div class="download-progress-track"><div class="download-progress-bar"></div></div>
+      </div>`;
+    return host;
+  }
+
+  function hideDownloadProgress() {
+    const host = document.getElementById("download-progress-host");
+    if (host) host.hidden = true;
+  }
+
+  function askDownloadTarget({ title, defaultDir, defaultFilename }) {
+    return new Promise((resolve) => {
+      const existing = document.getElementById("download-ask-modal");
+      if (existing) existing.remove();
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop";
+      backdrop.id = "download-ask-modal";
+      const desktop = isDesktopBridge();
+      backdrop.innerHTML = `
+        <div class="modal-card download-ask-card" role="dialog" aria-modal="true" aria-labelledby="download-ask-title">
+          <h3 id="download-ask-title">${escapeHtml(title || "保存文件")}</h3>
+          <p class="hint">${desktop ? "可修改目录与文件名；同名将自动加（1）（2）。" : "可修改文件名；浏览器模式下目录通常由浏览器决定，若支持将弹出系统保存框。"}</p>
+          <label class="download-ask-label">保存目录</label>
+          <div class="settings-key-row">
+            <input type="text" id="download-ask-dir" value="${escapeHtml(defaultDir || "")}" ${desktop ? "" : "readonly"} placeholder="${desktop ? "绝对路径目录" : "浏览器下载目录"}" />
+            ${desktop ? `<button type="button" class="btn-secondary" id="download-ask-browse">浏览</button>` : ""}
+          </div>
+          <label class="download-ask-label">文件名</label>
+          <input type="text" id="download-ask-name" value="${escapeHtml(defaultFilename || "导出.md")}" />
+          <div class="modal-actions">
+            <button type="button" class="btn-ghost" id="download-ask-cancel">取消</button>
+            <button type="button" class="btn-primary" id="download-ask-ok">开始下载</button>
+          </div>
+        </div>`;
+      document.body.appendChild(backdrop);
+      const cleanup = (result) => {
+        backdrop.remove();
+        resolve(result);
+      };
+      backdrop.querySelector("#download-ask-cancel")?.addEventListener("click", () => cleanup(null));
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) cleanup(null);
+      });
+      backdrop.querySelector("#download-ask-browse")?.addEventListener("click", async () => {
+        const dirInput = backdrop.querySelector("#download-ask-dir");
+        const apiBridge = desktopApi();
+        if (!apiBridge?.pick_directory) return;
+        try {
+          const res = await Promise.resolve(
+            apiBridge.pick_directory((dirInput && dirInput.value) || defaultDir || "")
+          );
+          if (res && res.cancelled) return;
+          if (!res || !res.ok) throw new Error((res && res.error) || "选择失败");
+          if (dirInput) dirInput.value = res.path || "";
+        } catch (e) {
+          toast(e.message || "选择文件夹失败", "error");
+        }
+      });
+      backdrop.querySelector("#download-ask-ok")?.addEventListener("click", () => {
+        const dir = (backdrop.querySelector("#download-ask-dir")?.value || "").trim();
+        let name = (backdrop.querySelector("#download-ask-name")?.value || "").trim();
+        if (!name) name = defaultFilename || "导出.md";
+        if (!name.toLowerCase().endsWith(".md")) name += ".md";
+        cleanup({ directory: dir, filename: safeDownloadName(name.replace(/\.md$/i, ""), "导出") + ".md" });
+      });
+      setTimeout(() => backdrop.querySelector("#download-ask-name")?.focus(), 0);
+    });
+  }
+
+  async function saveMarkdownToDisk({ directory, filename, text }) {
+    const apiBridge = desktopApi();
+    if (apiBridge?.save_text_file) {
+      const res = await Promise.resolve(
+        apiBridge.save_text_file(directory, filename, text)
+      );
+      if (!res || !res.ok) throw new Error((res && res.error) || "写入失败");
+      return { path: res.path, directory: res.directory || directory, filename: res.filename || filename, mode: "desktop" };
+    }
+    // 浏览器：优先系统保存框；否则 Blob 落到浏览器默认下载
+    if (window.showSaveFilePicker) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: filename,
+          types: [{ description: "Markdown", accept: { "text/markdown": [".md"] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        return { path: handle.name || filename, directory: "", filename: handle.name || filename, mode: "picker" };
+      } catch (e) {
+        if (e && (e.name === "AbortError" || e.name === "NotAllowedError")) {
+          throw new Error("已取消保存");
+        }
+        // 继续降级 Blob
+      }
+    }
+    triggerBlobDownload(new Blob([text], { type: "text/markdown;charset=utf-8" }), filename);
+    return { path: filename, directory: "", filename, mode: "blob" };
+  }
+
+  async function exportMarkdownFile({ dialogTitle, suggestedFilename, loadText }) {
+    const prefs = await ensureExportPrefs();
+    const defaultDir = await resolveDefaultDownloadDir();
+    let directory = defaultDir;
+    let filename = suggestedFilename;
+    if (prefs.ask_before_download) {
+      const chosen = await askDownloadTarget({
+        title: dialogTitle,
+        defaultDir,
+        defaultFilename: suggestedFilename,
+      });
+      if (!chosen) return;
+      directory = chosen.directory || defaultDir;
+      filename = chosen.filename || suggestedFilename;
+    }
+    if (isDesktopBridge() && !(directory || "").trim()) {
+      toast("请先在设置中指定下载目录，或开启下载前询问并选择目录", "error");
+      return;
+    }
+    showDownloadProgress("正在准备文件…");
+    try {
+      const text = await loadText();
+      if (!text || !String(text).trim()) throw new Error("没有可下载的内容");
+      showDownloadProgress("正在保存…");
+      // 小文件也给一点进度可见时间
+      await new Promise((r) => setTimeout(r, 280));
+      const saved = await saveMarkdownToDisk({
+        directory: (directory || "").trim(),
+        filename,
+        text: String(text),
+      });
+      if (saved.directory) await rememberLastDownloadDir(saved.directory);
+      else if (directory) await rememberLastDownloadDir(directory);
+      hideDownloadProgress();
+      if (saved.mode === "desktop") {
+        toast(`已保存到：${saved.path}`, "ok");
+      } else if (saved.mode === "picker") {
+        toast(`已保存：${saved.filename}`, "ok");
+      } else {
+        toast(`已开始下载：${saved.filename}`, "ok");
+      }
+    } catch (e) {
+      hideDownloadProgress();
+      if (e && e.message === "已取消保存") return;
+      toast(e.message || "下载失败", "error");
+    }
+  }
+
+  async function downloadReviewExport(sessionId, title, reviewMdFallback) {
+    if (!sessionId) {
+      toast("会话尚未就绪，请稍后再试", "error");
+      return;
+    }
+    const safeTitle = safeDownloadName(title, "面试复盘");
+    await exportMarkdownFile({
+      dialogTitle: "下载复盘报告",
+      suggestedFilename: `面试复盘-${safeTitle}.md`,
+      loadText: async () => {
+        const res = await fetch(
+          `${API}/sessions/${encodeURIComponent(sessionId)}/artifacts/interview_review.md`
+        );
+        if (res.ok) return await res.text();
+        if (reviewMdFallback && String(reviewMdFallback).trim()) {
+          return String(reviewMdFallback);
+        }
         let detail = `下载失败 HTTP ${res.status}`;
         try {
           const j = await res.json();
           detail = j.detail || detail;
         } catch (_) {}
         throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
-      }
-      const blob = await res.blob();
-      const safePos = String(position || "未命名").replace(/[\\/:*?"<>|]/g, "");
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `面试准备-${safePos}.md`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(a.href);
-    } catch (e) {
-      toast(e.message || "下载失败", "error");
-    }
+      },
+    });
+  }
+
+  async function downloadPrepExport(sessionId, position) {
+    const safePos = safeDownloadName(position, "未命名");
+    await exportMarkdownFile({
+      dialogTitle: "下载面试准备",
+      suggestedFilename: `面试准备-${safePos}.md`,
+      loadText: async () => {
+        const res = await fetch(`${API}/sessions/${encodeURIComponent(sessionId)}/prep/export`);
+        if (!res.ok) {
+          let detail = `下载失败 HTTP ${res.status}`;
+          try {
+            const j = await res.json();
+            detail = j.detail || detail;
+          } catch (_) {}
+          throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+        }
+        return await res.text();
+      },
+    });
   }
 
   function showPrepNewView() {

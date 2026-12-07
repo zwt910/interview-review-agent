@@ -2317,6 +2317,83 @@ pre.raw-box {
   margin-top: 0.75rem;
 }
 
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0 0.25rem;
+  font-size: 0.9rem;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.settings-check input {
+  width: 1rem;
+  height: 1rem;
+}
+
+.download-ask-label {
+  display: block;
+  margin: 0.75rem 0 0.35rem;
+  font-size: 0.82rem;
+  color: var(--text-3);
+}
+
+.download-ask-card .settings-key-row {
+  margin-bottom: 0.15rem;
+}
+
+.download-progress-host {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.28);
+  padding: 1rem;
+}
+
+.download-progress-host[hidden] {
+  display: none !important;
+}
+
+.download-progress-card {
+  width: min(22rem, 100%);
+  background: var(--surface-elevated);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-l);
+  padding: 1rem 1.1rem 1.15rem;
+  box-shadow: var(--shadow-lg);
+}
+
+.download-progress-label {
+  font-size: 0.92rem;
+  margin-bottom: 0.7rem;
+  color: var(--text-1);
+}
+
+.download-progress-track {
+  height: 0.45rem;
+  border-radius: 999px;
+  background: var(--fill-2, rgba(127, 127, 127, 0.18));
+  overflow: hidden;
+}
+
+.download-progress-bar {
+  height: 100%;
+  width: 40%;
+  border-radius: inherit;
+  background: var(--accent, #3b82f6);
+  animation: downloadIndeterminate 1.1s ease-in-out infinite;
+}
+
+@keyframes downloadIndeterminate {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(280%); }
+}
+
 .analyze-controls {
   margin-top: 1.25rem;
   padding-top: 1rem;
