@@ -342,14 +342,110 @@
         btn.remove();
         return;
       }
-      btn.addEventListener("click", () => {
-        const fresh =
-          key && typeof getTextByKey === "function"
-            ? getTextByKey(key)
-            : plainTextAfterHeadingRow(btn.closest(".section-heading-row, .prep-label-row"));
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        let fresh = "";
+        if (key && typeof getTextByKey === "function") {
+          fresh = getTextByKey(key);
+        } else if (btn.closest(".prep-point-summary")) {
+          // 考察点折叠块内的复制按钮：取同 block 的正文
+          const block = btn.closest(".prep-point");
+          const bodyEl = block ? block.querySelector(".prep-point-body") : null;
+          fresh = bodyEl ? (bodyEl.innerText || "").trim() : "";
+        } else {
+          fresh = plainTextAfterHeadingRow(btn.closest(".section-heading-row, .prep-label-row"));
+        }
         copyPlainWithButtonFeedback(fresh, btn);
       });
     });
+  }
+
+  /** 解析长篇报告中的 h2 章节，为每个章节加 id，返回带 id 的 html 与目录项列表。 */
+  function buildReportToc(html) {
+    const div = document.createElement("div");
+    div.innerHTML = html;
+    const items = [];
+    div.querySelectorAll("h2").forEach((h, i) => {
+      const id = `report-sec-${i}`;
+      h.id = id;
+      const text = (h.textContent || "").replace(/\s+/g, " ").trim();
+      if (text) items.push({ id, text });
+    });
+    return { html: div.innerHTML, items };
+  }
+
+  function renderReportTocHtml(items) {
+    if (!items || !items.length) return "";
+    return `
+      <nav class="report-toc" aria-label="报告章节目录">
+        <div class="report-toc-head">章节</div>
+        <div class="report-toc-list">
+          ${items
+            .map((it, i) => {
+              const raw = (it.text || "").trim();
+              let idText = "总览";
+              let rest = raw;
+              const qm = raw.match(/^(Q\d+)\s*[｜|]\s*(.*)$/);
+              const fm = raw.match(/^(.+?)\s*[｜|]\s*自由(追问|设问)\s*[｜|]\s*(.*)$/);
+              if (qm) {
+                idText = qm[1];
+                rest = qm[2];
+              } else if (fm) {
+                idText = fm[2] === "设问" ? "设问" : "追问";
+                rest = fm[3];
+              } else if (raw.startsWith("汇总")) {
+                idText = "总览";
+                rest = raw;
+              }
+              const active = i === 0 ? "active" : "";
+              return `<button type="button" class="report-toc-item ${active}" data-target="${escapeHtml(
+                it.id
+              )}">
+                <span class="report-toc-id">${escapeHtml(idText)}</span>
+                <span class="report-toc-topic">${escapeHtml(rest || raw)}</span>
+              </button>`;
+            })
+            .join("")}
+        </div>
+      </nav>`;
+  }
+
+  function bindReportToc() {
+    const container = document.getElementById("report-scroll");
+    const tocEls = document.querySelectorAll(".report-toc-item");
+    if (!container || !tocEls.length) return;
+
+    const ids = [];
+    tocEls.forEach((el) => {
+      const id = el.dataset.target;
+      if (id && document.getElementById(id)) ids.push(id);
+    });
+
+    tocEls.forEach((el) => {
+      el.addEventListener("click", () => {
+        const target = document.getElementById(el.dataset.target);
+        if (!target) return;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        tocEls.forEach((x) => x.classList.toggle("active", x === el));
+      });
+    });
+
+    const onScroll = () => {
+      const top = container.getBoundingClientRect().top + 28;
+      let current = ids[0] || "";
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const h = document.getElementById(ids[i]);
+        if (h && h.getBoundingClientRect().top <= top) {
+          current = ids[i];
+          break;
+        }
+      }
+      tocEls.forEach((el) =>
+        el.classList.toggle("active", el.dataset.target === current)
+      );
+    };
+    container.addEventListener("scroll", onScroll, { passive: true });
+    requestAnimationFrame(onScroll);
   }
 
   function formatTime(iso) {
@@ -717,10 +813,16 @@
     if (state.tab === "per_qa") {
       body = renderPerQaBody(vm);
     } else if (state.tab === "report") {
-      const reportHtml = injectReportSectionCopyChrome(
-        renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_")
-      );
-      body = `<div class="markdown-body analysis-noselect" id="report-markdown">${reportHtml}</div>`;
+      const rendered = renderMarkdown(vm.reviewMd || "_报告生成中或尚未完成…_");
+      const reportHtml = injectReportSectionCopyChrome(rendered);
+      const { html: bodyHtml, items: tocItems } = buildReportToc(reportHtml);
+      body = `
+        <div class="report-layout">
+          ${renderReportTocHtml(tocItems)}
+          <div class="report-scroll" id="report-scroll">
+            <div class="markdown-body analysis-noselect" id="report-markdown">${bodyHtml}</div>
+          </div>
+        </div>`;
     } else if (state.tab === "free_ask") {
       body = renderFreeAskPanel(vm);
     } else if (state.tab === "extras") {
@@ -803,6 +905,7 @@
     if (state.tab === "report") {
       const reportRoot = document.getElementById("report-markdown");
       bindSectionCopyButtons(reportRoot);
+      bindReportToc();
     }
 
     if (state.tab === "per_qa") {
@@ -844,6 +947,15 @@
       bindSectionCopyButtons(perQaRoot, (key) =>
         analysisSectionPlain(ctx.analysis, ctx.qa, key)
       );
+      document.querySelectorAll(".qa-outline-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = Number(btn.dataset.qaIndex);
+          if (Number.isFinite(target)) {
+            state.qaIndex = target;
+            renderResultView();
+          }
+        });
+      });
     }
 
     if (state.tab !== "per_qa") {
@@ -1553,6 +1665,32 @@
           )}</p>`
         : "";
 
+    // 题号大纲：左侧列出整场题目，点选即跳题；窄屏由 CSS 隐藏，回落到底部翻页
+    const outlineHtml = `
+      <nav class="qa-outline" aria-label="题目目录">
+        <div class="qa-outline-head">题目</div>
+        <div class="qa-outline-list" role="tablist" aria-orientation="vertical">
+          ${list
+            .map((item, i) => {
+              const q = item.qa || {};
+              const kind = isFreeFollowupQa(q)
+                ? "追问"
+                : isFreeAskQa(q)
+                  ? "设问"
+                  : "";
+              const active = i === idx ? "active" : "";
+              const qid = escapeHtml(q.id || `${i + 1}`);
+              const preview = escapeHtml((q.question || q.topic || "").slice(0, 48));
+              return `<button type="button" class="qa-outline-item ${active}" data-qa-index="${i}" role="tab" aria-selected="${i === idx}">
+                <span class="qa-outline-id">${qid}</span>
+                <span class="qa-outline-topic">${preview || "（无题目文本）"}</span>
+                ${kind ? `<span class="qa-outline-kind">${kind}</span>` : ""}
+              </button>`;
+            })
+            .join("")}
+        </div>
+      </nav>`;
+
     const pagerHtml = jumpable
       ? `<div class="qa-pager qa-pager-jump" title="输入题号后回车跳转">
            <input type="number" id="qa-jump-input" class="qa-jump-input" min="1" max="${list.length}" value="${idx + 1}" aria-label="跳转到题号" />
@@ -1563,10 +1701,13 @@
 
     return `
       <div class="per-qa-layout">
-        <div class="per-qa-scroll">
-          ${versionBar}
-          ${feedbackNote}
-          <div class="markdown-body analysis-noselect">${bodyHtml}</div>
+        <div class="per-qa-columns">
+          ${outlineHtml}
+          <div class="per-qa-scroll">
+            ${versionBar}
+            ${feedbackNote}
+            <div class="markdown-body analysis-noselect">${bodyHtml}</div>
+          </div>
         </div>
         <div class="qa-nav-footer">
           <div class="qa-nav">
@@ -1709,62 +1850,89 @@
         <h2 class="brand-hero">面试复盘助手</h2>
         <p class="lead">上传后将分步转写文稿、澄清问题、生成问答对，每步均可编辑确认，再进入逐题分析。</p>
 
-        <div class="field-block">
-          <label for="session-title">会话标题（可选）</label>
-          <input type="text" id="session-title" placeholder="例如：某厂产品岗一面" maxlength="200" />
-        </div>
-
-        <div class="field-block">
-          <label for="session-position">面试岗位 <span class="req">*</span></label>
-          <div class="hint">必填。将写入逐题分析提示词，用于评价与改进回答。</div>
-          <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
-        </div>
-
-        <form id="review-form" class="upload-grid" autocomplete="off">
-          <div class="file-field" data-drop="dialogue" role="button" tabindex="0" aria-label="上传面试对话">
-            <label>面试对话（必填）</label>
-            <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
-            <input type="file" id="file-dialogue" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required tabindex="-1" />
-            <div class="file-name" id="name-dialogue"></div>
-          </div>
-          <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
-            <label>简历（可选）</label>
-            <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
-            <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
-            <div class="file-name" id="name-resume"></div>
-          </div>
-        </form>
-
-        <div class="field-block resume-notes-block" id="resume-notes-block">
-          <label for="resume-notes">简历注释（可选）</label>
-          <div class="hint">写在简历上传下方。补充项目背景、指标口径、文稿里没说清的经历等，帮助 AI 更懂你；不填不影响原流程。开始解析后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
-          <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…；离职原因文稿里没写全…"></textarea>
-          <div class="notes-history" id="notes-history">
-            <div class="notes-history-head">历史注释</div>
-            <div class="notes-history-list" id="notes-history-list">
-              <div class="notes-history-empty">加载中…</div>
+        <section class="form-group-section" aria-label="必填基础材料">
+          <div class="form-group-head">
+            <span class="form-group-num" aria-hidden="true">1</span>
+            <div class="form-group-txt">
+              <div class="form-group-title">必填基础材料</div>
+              <div class="form-group-desc">只需岗位和面试对话即可开始，其余材料可稍后补充。</div>
             </div>
           </div>
-        </div>
-
-        <div class="field-block">
-          <label>岗位 JD（可选）</label>
-          <div class="hint">二选一：粘贴纯文本，或上传 .docx。</div>
-          <div class="mode-toggle" id="jd-mode-toggle" role="group" aria-label="岗位 JD 输入方式">
-            <button type="button" class="mode-btn active" data-jd-mode="text">粘贴文本</button>
-            <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
+          <div class="field-block">
+            <label for="session-position">面试岗位 <span class="req">*</span></label>
+            <div class="hint">必填。将写入逐题分析提示词，用于评价与改进回答。</div>
+            <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
           </div>
-          <div id="jd-panel-text" class="jd-panel">
-            <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
-          </div>
-          <div id="jd-panel-file" class="jd-panel" hidden>
-            <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
+          <form id="review-form" class="upload-grid upload-grid--single" autocomplete="off">
+            <div class="file-field" data-drop="dialogue" role="button" tabindex="0" aria-label="上传面试对话">
+              <label>面试对话（必填）</label>
               <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
-              <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
-              <div class="file-name" id="name-jd"></div>
+              <input type="file" id="file-dialogue" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required tabindex="-1" />
+              <div class="file-name" id="name-dialogue"></div>
+            </div>
+          </form>
+        </section>
+
+        <section class="form-group-section" aria-label="可选材料增强">
+          <div class="form-group-head">
+            <span class="form-group-num" aria-hidden="true">2</span>
+            <div class="form-group-txt">
+              <div class="form-group-title">可选材料增强</div>
+              <div class="form-group-desc">补充标题、简历和岗位 JD，让分析与改进建议更有针对性。</div>
             </div>
           </div>
-        </div>
+          <div class="field-block">
+            <label for="session-title">会话标题（可选）</label>
+            <input type="text" id="session-title" placeholder="例如：某厂产品岗一面" maxlength="200" />
+          </div>
+          <form class="upload-grid upload-grid--single" autocomplete="off">
+            <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
+              <label>简历（可选）</label>
+              <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
+              <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+              <div class="file-name" id="name-resume"></div>
+            </div>
+          </form>
+          <div class="field-block">
+            <label>岗位 JD（可选）</label>
+            <div class="hint">二选一：粘贴纯文本，或上传 .docx。</div>
+            <div class="mode-toggle" id="jd-mode-toggle" role="group" aria-label="岗位 JD 输入方式">
+              <button type="button" class="mode-btn active" data-jd-mode="text">粘贴文本</button>
+              <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
+            </div>
+            <div id="jd-panel-text" class="jd-panel">
+              <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
+            </div>
+            <div id="jd-panel-file" class="jd-panel" hidden>
+              <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
+                <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+                <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+                <div class="file-name" id="name-jd"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-group-section" aria-label="背景注释加分项">
+          <div class="form-group-head">
+            <span class="form-group-num" aria-hidden="true">3</span>
+            <div class="form-group-txt">
+              <div class="form-group-title">背景注释加分项</div>
+              <div class="form-group-desc">补充项目背景、指标口径等，帮助 AI 更懂你；不填不影响原流程。</div>
+            </div>
+          </div>
+          <div class="field-block resume-notes-block" id="resume-notes-block">
+            <label for="resume-notes">简历注释（可选）</label>
+            <div class="hint">补充项目背景、指标口径、文稿里没说清的经历等，帮助 AI 更懂你。开始解析后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
+            <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…；离职原因文稿里没写全…"></textarea>
+            <div class="notes-history" id="notes-history">
+              <div class="notes-history-head">历史注释</div>
+              <div class="notes-history-list" id="notes-history-list">
+                <div class="notes-history-empty">加载中…</div>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <p class="privacy-note">本服务不脱敏。结果保存在本机 data/sessions。</p>
 
@@ -2096,10 +2264,28 @@
     }
     els.topbarTitle.textContent = title;
 
+    // 3 步 stepper：转写 → 问题 → 问答
+    const stepIndex = step === "transcript" ? 0 : step === "questions" ? 1 : 2;
+    const stepLabels = ["转写", "问题", "问答"];
+    const stepperHtml = `
+      <ol class="wizard-stepper" aria-label="澄清进度">
+        ${stepLabels
+          .map((lb, i) => {
+            const cls = i < stepIndex ? "is-done" : i === stepIndex ? "is-active" : "";
+            const mark = i < stepIndex ? "✓" : String(i + 1);
+            return `<li class="wizard-step ${cls}">
+              <span class="wizard-step-dot">${mark}</span>
+              <span class="wizard-step-label">${lb}</span>
+            </li>`;
+          })
+          .join("")}
+      </ol>`;
+
     // 步骤1仍用大文本；步骤2/3改为一题一框
     if (step === "transcript") {
       els.workspace.innerHTML = `
         <div class="panel">
+          ${stepperHtml}
           <p class="wizard-stage-note">【${escapeHtml(stageNote)}】</p>
           ${hint ? `<p class="lead" style="margin-top:0.5rem">${escapeHtml(hint)}</p>` : ""}
           <div class="field-block">
@@ -2203,6 +2389,7 @@
 
     els.workspace.innerHTML = `
       <div class="panel">
+        ${stepperHtml}
         <p class="wizard-stage-note">【${escapeHtml(stageNote)}】</p>
         ${hint ? `<p class="lead" style="margin-top:0.5rem">${escapeHtml(hint)}</p>` : ""}
         <div class="field-block">
@@ -2855,15 +3042,31 @@
         : "";
       answerBlock = `
         <div class="prep-answer">
-          <div class="prep-label-row">
+          <div class="prep-label-row prep-answer-head">
             <div class="prep-label">合理回答</div>
-            ${answerCopy}
+            <span class="prep-answer-actions">
+              ${answerCopy}
+              <button type="button" class="btn-ghost prep-hide" title="收起合理回答" aria-label="收起合理回答">收起</button>
+            </span>
           </div>
           <div class="markdown-body analysis-noselect">${renderMarkdown(ver.reasonable_answer)}</div>
-          <button type="button" class="btn-ghost prep-hide">收起</button>
         </div>`;
     } else if (hasAnswer) {
-      answerBlock = `<button type="button" class="prep-think">自己先思考一下吧</button>`;
+      answerBlock = `
+        <button type="button" class="prep-think" aria-label="查看合理回答">
+          <span class="prep-think-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9.5 18h5"></path>
+              <path d="M10.5 21h3"></path>
+              <path d="M12 3a6 6 0 0 0-3.6 10.7c.46.37.86.83 1.07 1.33.13.31.44.47.78.47h3.5c.34 0 .65-.16.78-.47.21-.5.61-.96 1.07-1.33A6 6 0 0 0 12 3z"></path>
+            </svg>
+          </span>
+          <span class="prep-think-copy">
+            <span class="prep-think-title">先自己想一想</span>
+            <span class="prep-think-sub">组织好你的回答后，再点开对照参考</span>
+          </span>
+          <span class="prep-think-cta" aria-hidden="true">查看合理回答</span>
+        </button>`;
     }
     const errorBlock = failed
       ? `<p class="prep-error">${escapeHtml(q.error || (ver && ver.error) || "分析失败")}</p>
@@ -2871,36 +3074,62 @@
       : "";
     const learnBlock = hasAnswer
       ? `
-        <div class="prep-learn">
-          <label>修订合理回答（考察点不变）</label>
-          <textarea class="prep-revise-input" rows="2" placeholder="想怎么改这版合理回答？例如：更短、先讲结论"></textarea>
-          <button type="button" class="btn-secondary prep-revise-btn">按要求修订</button>
-          <label>继续追问（题干由你来写）</label>
-          <textarea class="prep-follow-input" rows="2" placeholder="写下追问，例如：当时的指标是怎么定的？"></textarea>
-          <button type="button" class="btn-secondary prep-follow-btn">生成追问</button>
-        </div>`
+        <details class="prep-learn">
+          <summary class="prep-learn-summary">
+            <span class="prep-learn-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path>
+              </svg>
+            </span>
+            <span>更多操作</span>
+            <span class="prep-learn-hint">修订合理回答 · 继续追问</span>
+            <span class="prep-learn-chevron" aria-hidden="true">›</span>
+          </summary>
+          <div class="prep-learn-body">
+            <div class="prep-learn-field">
+              <label>修订合理回答（考察点不变）</label>
+              <textarea class="prep-revise-input" rows="2" placeholder="想怎么改这版合理回答？例如：更短、先讲结论"></textarea>
+              <button type="button" class="btn-secondary prep-revise-btn">按要求修订</button>
+            </div>
+            <div class="prep-learn-field">
+              <label>继续追问（题干由你来写）</label>
+              <textarea class="prep-follow-input" rows="2" placeholder="写下追问，例如：当时的指标是怎么定的？"></textarea>
+              <button type="button" class="btn-secondary prep-follow-btn">生成追问</button>
+            </div>
+          </div>
+        </details>`
       : "";
     const pointCopy = isCopyablePlain(point)
       ? `<button type="button" class="btn-copy-section" title="复制本段正文">复制</button>`
       : "";
     const pointBlock = point
-      ? `<div class="prep-label-row"><div class="prep-label">考察点</div>${pointCopy}</div><div class="markdown-body analysis-noselect">${renderMarkdown(point)}</div>`
+      ? `
+        <details class="prep-point" ${analyzing ? "" : ""}>
+          <summary class="prep-point-summary">
+            <span class="prep-point-icon" aria-hidden="true">◈</span>
+            <span>考察点</span>
+            ${pointCopy}
+          </summary>
+          <div class="prep-point-body markdown-body analysis-noselect">${renderMarkdown(point)}</div>
+        </details>`
       : analyzing
         ? ""
         : `<p class="hint">考察点还没有生成。</p>`;
     return `
-      <article class="prep-q" id="prep-q-${escapeHtml(q.id)}" data-qid="${escapeHtml(q.id)}" data-version="${ver ? ver.version : ""}">
+      <article class="prep-q ${analyzing ? "is-analyzing" : ""}" id="prep-q-${escapeHtml(q.id)}" data-qid="${escapeHtml(q.id)}" data-version="${ver ? ver.version : ""}">
         <header class="prep-q-head">
-          <div>${parentBit}<span class="prep-qid">${escapeHtml(q.id)}</span></div>
-          <button type="button" class="btn-danger prep-del">删除</button>
+          <div class="prep-q-title">${parentBit}<span class="prep-qid">${escapeHtml(q.id)}</span></div>
+          <button type="button" class="btn-ghost prep-del" title="删除此题" aria-label="删除此题">删除</button>
         </header>
         <div class="prep-stem">${escapeHtml(q.question || "")}</div>
         ${pointBlock}
         ${versionBar}
         ${feedback}
-        <label class="prep-label" for="thought-${escapeHtml(q.id)}">我的思路（可选）</label>
-        <p class="hint">只保存在本机，不会发给模型。</p>
-        <textarea id="thought-${escapeHtml(q.id)}" class="prep-thought" rows="3" placeholder="先把你自己的讲法写在这里，再对照合理回答。">${escapeHtml(q.user_thought || "")}</textarea>
+        <div class="prep-thought-block">
+          <label class="prep-label" for="thought-${escapeHtml(q.id)}">我的思路 <span class="prep-label-sub">可选 · 只存本机</span></label>
+          <textarea id="thought-${escapeHtml(q.id)}" class="prep-thought" rows="3" placeholder="先把你自己的讲法写在这里，再对照合理回答。">${escapeHtml(q.user_thought || "")}</textarea>
+        </div>
         ${answerBlock}
         ${errorBlock}
         ${learnBlock}
@@ -2937,7 +3166,7 @@
       }
     });
     if (!batches.length) {
-      return `<div class="empty-state compact">确认题目并分析后，会按批次列在这里。</div>`;
+      return `<div class="empty-state compact">还没有确认的题目。</div>`;
     }
     return batches
       .map((batch) => {
@@ -2976,6 +3205,7 @@
     }
 
     const draft = prep.draft || null;
+    const questions = prep.questions || [];
     const scopeValue = draft?.scope || state.prepComposer?.scope || "";
     const countValue = Number(draft?.count || state.prepComposer?.count || 3);
     const countOptions = [1, 2, 3, 4, 5]
@@ -2983,14 +3213,19 @@
       .join("");
     const genLabel = draft ? "重新生成本批" : "生成面试题";
     const appendHint =
-      (prep.questions || []).length && !draft
+      questions.length && !draft
         ? `<p class="hint">已确认的题会保留，新的一批追加在后面。</p>`
         : "";
     const draftHtml = draft
       ? `
-        <section class="prep-draft">
-          <h3>待确认的题目</h3>
-          <p class="hint">可以改题干、删掉某一题，或自己加一题。确认之后题干不再修改，才会写考察点和合理回答。</p>
+        <section class="prep-draft prep-stage-card" aria-label="待确认的题目">
+          <div class="prep-stage-head">
+            <span class="prep-stage-num" aria-hidden="true">2</span>
+            <div class="prep-stage-txt">
+              <h3>待确认的题目</h3>
+              <p class="hint">改题干、删题或自己加题。确认后题干不再修改，才会写考察点和合理回答。</p>
+            </div>
+          </div>
           <div id="prep-draft-list">
             ${(draft.stems || [])
               .map(
@@ -2998,7 +3233,7 @@
               <div class="prep-draft-row">
                 <span class="prep-draft-num">${i + 1}</span>
                 <textarea class="prep-stem-input" rows="2">${escapeHtml(stem || "")}</textarea>
-                <button type="button" class="btn-ghost prep-stem-del" data-stem="${i}">删除</button>
+                <button type="button" class="btn-ghost prep-stem-del" data-stem="${i}" title="删除此题" aria-label="删除此题">删除</button>
               </div>`
               )
               .join("")}
@@ -3025,6 +3260,16 @@
       resumeNotes: detail.resume_notes || "",
     };
 
+    // 已确认题目的进度统计（用于章节头）
+    const revealedCount = questions.filter((q) => {
+      const v = pickPrepVersion(q);
+      return v && v.revealed;
+    }).length;
+    const readyCount = questions.filter((q) => {
+      const v = pickPrepVersion(q);
+      return v && prepHasAnswer(v);
+    }).length;
+
     els.workspace.innerHTML = `
       <div class="panel prep-page">
         <div class="meta-row">
@@ -3032,9 +3277,14 @@
           <span class="kind-badge">准备</span>
         </div>
         ${warnHtml}
-        <section class="prep-composer">
-          <label for="prep-scope">提问范围</label>
-          <p class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</p>
+        <section class="prep-composer prep-stage-card" aria-label="设定出题范围">
+          <div class="prep-stage-head">
+            <span class="prep-stage-num" aria-hidden="true">1</span>
+            <div class="prep-stage-txt">
+              <h3>设定出题范围</h3>
+              <p class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</p>
+            </div>
+          </div>
           <textarea id="prep-scope" rows="3" placeholder="针对简历中的某项目提问">${escapeHtml(scopeValue)}</textarea>
           <div class="prep-count-row">
             <label for="prep-count">本次出题数量</label>
@@ -3047,8 +3297,16 @@
         </section>
         ${draftHtml}
         <div class="progress-panel" id="progress-panel"><div id="progress-label"></div></div>
-        <h3 class="prep-confirmed-title">已确认的题目</h3>
-        ${renderPrepBatches(prep.questions || [])}
+        <section class="prep-confirmed" aria-label="已确认的题目">
+          <div class="prep-stage-head prep-confirmed-head">
+            <span class="prep-stage-num" aria-hidden="true">3</span>
+            <div class="prep-stage-txt">
+              <h3 class="prep-confirmed-title">已确认的题目</h3>
+              <p class="hint">${questions.length ? `共 ${questions.length} 题 · 已生成 ${readyCount} 道回答 · 已查看 ${revealedCount} 道` : "确认并分析后，题目会按批次列在这里。"}</p>
+            </div>
+          </div>
+          ${renderPrepBatches(questions)}
+        </section>
         <details class="prep-materials">
           <summary>本次材料</summary>
           ${renderExtrasBody(vm)}
@@ -3558,72 +3816,86 @@
         <h2 class="brand-hero">面试准备</h2>
         <p class="lead">上传简历和岗位，用自己的话划定出题范围。先确认题干，再看考察点；合理回答默认收起，想完再点开对照。</p>
 
-        <div class="field-block">
-          <label for="session-title">会话标题（可选）</label>
-          <input type="text" id="session-title" placeholder="例如：某厂产品岗准备" maxlength="200" />
-        </div>
-
-        <div class="field-block">
-          <label for="session-position">面试岗位 <span class="req">*</span></label>
-          <div class="hint">必填。用来约束出题和考察点。</div>
-          <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
-        </div>
-
-        <form id="prep-form" class="upload-grid" autocomplete="off">
-          <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
-            <label>简历（必填）</label>
-            <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
-            <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
-            <div class="file-name" id="name-resume"></div>
-          </div>
-        </form>
-
-        <div class="field-block resume-notes-block" id="resume-notes-block">
-          <label for="resume-notes">简历注释（可选）</label>
-          <div class="hint">补充项目背景、指标口径等。提交后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
-          <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…"></textarea>
-          <div class="notes-history" id="notes-history">
-            <div class="notes-history-head">历史注释</div>
-            <div class="notes-history-list" id="notes-history-list">
-              <div class="notes-history-empty">加载中…</div>
+        <section class="form-group-section" aria-label="必填核心材料">
+          <div class="form-group-head">
+            <span class="form-group-num" aria-hidden="true">1</span>
+            <div class="form-group-txt">
+              <div class="form-group-title">必填核心材料</div>
+              <div class="form-group-desc">岗位、简历和出题范围是生成题目的核心依据。</div>
             </div>
           </div>
-        </div>
-
-        <div class="field-block">
-          <label>岗位 JD（可选）</label>
-          <div class="hint">二选一：粘贴纯文本，或上传 .docx。</div>
-          <div class="mode-toggle" id="jd-mode-toggle" role="group" aria-label="岗位 JD 输入方式">
-            <button type="button" class="mode-btn active" data-jd-mode="text">粘贴文本</button>
-            <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
+          <div class="field-block">
+            <label for="session-position">面试岗位 <span class="req">*</span></label>
+            <div class="hint">必填。用来约束出题和考察点。</div>
+            <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
           </div>
-          <div id="jd-panel-text" class="jd-panel">
-            <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
-          </div>
-          <div id="jd-panel-file" class="jd-panel" hidden>
-            <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
-              <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
-              <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
-              <div class="file-name" id="name-jd"></div>
+          <form id="prep-form" class="upload-grid upload-grid--single" autocomplete="off">
+            <div class="file-field" data-drop="resume" role="button" tabindex="0" aria-label="上传简历">
+              <label>简历（必填）</label>
+              <div class="hint">支持 .pdf / .docx · 点击整框或拖拽上传</div>
+              <input type="file" id="file-resume" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+              <div class="file-name" id="name-resume"></div>
+            </div>
+          </form>
+          <div class="field-block">
+            <label for="prep-scope">提问范围 <span class="req">*</span></label>
+            <div class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</div>
+            <textarea id="prep-scope" rows="3" placeholder="针对简历中的某项目提问"></textarea>
+            <div class="prep-count-row">
+              <label for="prep-count">本次出题数量</label>
+              <select id="prep-count">
+                <option value="1">1 道</option>
+                <option value="2">2 道</option>
+                <option value="3" selected>3 道</option>
+                <option value="4">4 道</option>
+                <option value="5">5 道</option>
+              </select>
             </div>
           </div>
-        </div>
+        </section>
 
-        <div class="field-block">
-          <label for="prep-scope">提问范围 <span class="req">*</span></label>
-          <div class="hint">用自己的话写。例如：针对简历中的某项目提问；问沟通协作方面的问题；问 agent 评估方面的问题。</div>
-          <textarea id="prep-scope" rows="3" placeholder="针对简历中的某项目提问"></textarea>
-          <div class="prep-count-row">
-            <label for="prep-count">本次出题数量</label>
-            <select id="prep-count">
-              <option value="1">1 道</option>
-              <option value="2">2 道</option>
-              <option value="3" selected>3 道</option>
-              <option value="4">4 道</option>
-              <option value="5">5 道</option>
-            </select>
+        <section class="form-group-section" aria-label="可选参考材料">
+          <div class="form-group-head">
+            <span class="form-group-num" aria-hidden="true">2</span>
+            <div class="form-group-txt">
+              <div class="form-group-title">可选参考材料</div>
+              <div class="form-group-desc">补充标题、岗位 JD 和简历注释，让题目更有针对性。</div>
+            </div>
           </div>
-        </div>
+          <div class="field-block">
+            <label for="session-title">会话标题（可选）</label>
+            <input type="text" id="session-title" placeholder="例如：某厂产品岗准备" maxlength="200" />
+          </div>
+          <div class="field-block">
+            <label>岗位 JD（可选）</label>
+            <div class="hint">二选一：粘贴纯文本，或上传 .docx。</div>
+            <div class="mode-toggle" id="jd-mode-toggle" role="group" aria-label="岗位 JD 输入方式">
+              <button type="button" class="mode-btn active" data-jd-mode="text">粘贴文本</button>
+              <button type="button" class="mode-btn" data-jd-mode="file">上传文件</button>
+            </div>
+            <div id="jd-panel-text" class="jd-panel">
+              <textarea id="job-description" class="autosize-textarea" rows="1" placeholder="粘贴岗位职责与要求…"></textarea>
+            </div>
+            <div id="jd-panel-file" class="jd-panel" hidden>
+              <div class="file-field" data-drop="jd" role="button" tabindex="0" aria-label="上传岗位 JD 文件">
+                <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+                <input type="file" id="file-jd" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" tabindex="-1" />
+                <div class="file-name" id="name-jd"></div>
+              </div>
+            </div>
+          </div>
+          <div class="field-block resume-notes-block" id="resume-notes-block">
+            <label for="resume-notes">简历注释（可选）</label>
+            <div class="hint">补充项目背景、指标口径等。提交后若与历史不完全相同则存入下方（最多近 10 条），下次可一键回填。</div>
+            <textarea id="resume-notes" class="autosize-textarea" rows="1" placeholder="例如：某某项目里我负责的评测指标实际是…"></textarea>
+            <div class="notes-history" id="notes-history">
+              <div class="notes-history-head">历史注释</div>
+              <div class="notes-history-list" id="notes-history-list">
+                <div class="notes-history-empty">加载中…</div>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <p class="privacy-note">本服务不脱敏。结果保存在本机 data/sessions。合理回答在你点开之前不会直接摊在页面上。</p>
         <div class="form-actions">

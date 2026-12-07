@@ -3,39 +3,43 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#eef2f4" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f1418" media="(prefers-color-scheme: dark)" />
   <title>面试复盘助手</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261206c" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261207g" />
   <!-- marked 本地托管：外网 CDN 偶发失败时整段会掉进深色 pre，结果页会黑底 -->
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.min.js"></script>
-  <script defer src="/static/js/app.js?v=20261206d"></script>
+  <script defer src="/static/js/app.js?v=20261207g"></script>
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar" id="sidebar">
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.5 6.5h10.5a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5h-5.4l-3.6 3v-3H4.5a2.5 2.5 0 0 1-2.5-2.5V9a2.5 2.5 0 0 1 2.5-2.5z" />
+            <path d="M8.3 12.4l2.1 2.1 4.6-4.6" />
+          </svg>
+        </div>
         <div class="brand-text">
           <h1>面试复盘助手</h1>
           <p>本地会话 · 一次生成可回看</p>
         </div>
       </div>
 
-      <div class="sidebar-actions">
-        <button type="button" class="btn-primary btn-block" id="btn-new">
-          新建复盘
-        </button>
-        <button type="button" class="btn-secondary btn-block" id="btn-prep">
-          面试准备
-        </button>
-      </div>
+      <nav class="sidebar-actions" aria-label="新建">
+        <button type="button" class="btn-primary btn-block" id="btn-new">新建复盘</button>
+        <button type="button" class="btn-secondary btn-block" id="btn-prep">面试准备</button>
+      </nav>
 
-      <div class="sidebar-label">历史会话</div>
-      <div class="session-list" id="session-list" role="list"></div>
+      <div class="sidebar-label" id="sidebar-label">历史会话</div>
+      <div class="session-list" id="session-list" role="list" aria-labelledby="sidebar-label"></div>
 
       <footer class="sidebar-foot">
         <button type="button" class="btn-settings" id="btn-settings">设置</button>
@@ -46,7 +50,12 @@
 
     <main class="main">
       <header class="topbar">
-        <button type="button" class="btn-ghost mobile-only" id="btn-toggle-sidebar" aria-label="打开菜单">菜单</button>
+        <button type="button" class="btn-ghost mobile-only" id="btn-toggle-sidebar" aria-label="打开菜单" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+          <span>菜单</span>
+        </button>
         <div class="topbar-title" id="topbar-title">开始一次新的面试复盘</div>
         <div class="topbar-actions" id="topbar-actions"></div>
       </header>
