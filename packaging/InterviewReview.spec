@@ -27,6 +27,9 @@ hiddenimports = [
     "fitz",
     "docx",
     "openai",
+    "mutagen.mp3",
+    "mutagen.mp4",
+    "mutagen.wave",
     "pydantic_settings",
     "webview",
 ]

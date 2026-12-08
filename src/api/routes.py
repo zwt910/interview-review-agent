@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from threading import Lock
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from config.asr_config import AUDIO_EXTENSIONS, MAX_AUDIO_BYTES, aliyun_credentials
 from config.llm_config import clear_config_caches, resolved_api_key
 from config.user_settings import apply_settings_payload, settings_public_dict
 from src.models.schemas import QAItem
@@ -23,6 +25,7 @@ from src.pipeline.analysis_control import get_controller
 from src.pipeline.events import event_to_sse
 from src.pipeline.review_pipeline import InterviewReviewPipeline
 from src.pipeline.wizard import ParseWizard
+from src.services.aliyun_asr import inspect_audio
 from src.services.context_compress import load_or_build_analysis_context
 from src.services.free_ask import (
     free_ask_to_markdown,
@@ -46,6 +49,8 @@ from src.utils.request_context import get_request_id, set_request_id, set_sessio
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
+_audio_jobs: set[str] = set()
+_audio_jobs_lock = Lock()
 
 
 def _require_api_key_configured() -> None:
@@ -673,6 +678,9 @@ async def create_free_followup(session_id: str, qa_id: str, body: FreeFollowupBo
 
 @router.delete("/sessions/{session_id}")
 async def delete_session(session_id: str):
+    with _audio_jobs_lock:
+        if session_id in _audio_jobs:
+            raise HTTPException(status_code=409, detail="录音处理中，请完成后再删除")
     store = get_session_store()
     try:
         store.delete(session_id)
@@ -752,7 +760,8 @@ async def _resolve_job_description(
 
 @router.post("/sessions/wizard/start")
 async def wizard_start(
-    dialogue: UploadFile = File(..., description="面试对话 .docx"),
+    background_tasks: BackgroundTasks,
+    dialogue: UploadFile = File(..., description="面试对话文稿或录音"),
     position: str = Form(..., description="面试岗位（必填）"),
     resume: Optional[UploadFile] = File(None),
     resume_notes: Optional[str] = Form(None, description="简历注释（可选纯文本）"),
@@ -766,29 +775,50 @@ async def wizard_start(
     if not pos:
         raise HTTPException(status_code=400, detail="面试岗位为必填项")
 
-    dialogue_bytes, dialogue_name = await _read_upload(dialogue)
-    if not dialogue_bytes:
-        raise HTTPException(status_code=400, detail="对话文件为空")
-    if Path(dialogue_name or "").suffix.lower() != ".docx":
-        raise HTTPException(status_code=400, detail="对话文档仅支持 .docx")
+    dialogue_name = dialogue.filename or "upload.bin"
+    suffix = Path(dialogue_name).suffix.lower()
+    is_audio = suffix in AUDIO_EXTENSIONS
+    mono = None
+    if is_audio:
+        dialogue_bytes = await dialogue.read(MAX_AUDIO_BYTES + 1)
+        if len(dialogue_bytes) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="录音文件不能超过 100 MB")
+        try:
+            aliyun_credentials()
+            mono = inspect_audio(dialogue_bytes, suffix)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        if suffix != ".docx":
+            raise HTTPException(status_code=400, detail="请选择 DOCX 文稿或 MP3、M4A、WAV 录音")
+        dialogue_bytes, _ = await _read_upload(dialogue)
+        if not dialogue_bytes:
+            raise HTTPException(status_code=400, detail="对话文件为空")
 
     resume_bytes, resume_name = await _read_upload(resume)
     if resume_name and Path(resume_name).suffix.lower() not in (".pdf", ".docx"):
         raise HTTPException(status_code=400, detail="简历仅支持 .pdf / .docx")
 
+    if is_audio and resume_name and not resume_bytes:
+        raise HTTPException(status_code=422, detail="简历文件为空，请重新选择或移除简历")
     jd_text = await _resolve_job_description(job_description, jd_file)
     wizard = ParseWizard()
+    inputs = dict(
+        dialogue_bytes=dialogue_bytes,
+        dialogue_filename=dialogue_name,
+        position=pos,
+        resume_bytes=resume_bytes,
+        resume_filename=resume_name,
+        job_description=jd_text,
+        resume_notes=resume_notes or "",
+        title=title,
+    )
     try:
-        return wizard.start(
-            dialogue_bytes=dialogue_bytes,
-            dialogue_filename=dialogue_name or "dialogue.docx",
-            position=pos,
-            resume_bytes=resume_bytes,
-            resume_filename=resume_name,
-            job_description=jd_text,
-            resume_notes=resume_notes or "",
-            title=title,
-        )
+        if not is_audio:
+            return wizard.start(**inputs)
+        data = wizard.start(**inputs, audio_mono=mono, prepare_only=True)
+        _queue_audio(background_tasks, data["session_id"], mono=mono)
+        return {**data, "workflow_step": "audio_uploading"}
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     except RuntimeError as e:
@@ -796,6 +826,93 @@ async def wizard_start(
     except Exception as e:
         logger.exception("向导启动失败")
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
+
+
+def _queue_audio(
+    background_tasks: BackgroundTasks, session_id: str, *, mono: bool, use_raw: bool = False,
+) -> None:
+    with _audio_jobs_lock:
+        if session_id in _audio_jobs:
+            raise HTTPException(status_code=409, detail="录音正在处理中")
+        _audio_jobs.add(session_id)
+    background_tasks.add_task(_run_audio, session_id, mono, use_raw)
+
+
+def _run_audio(session_id: str, mono: bool, use_raw: bool) -> None:
+    wizard = ParseWizard()
+    store = wizard.store
+    try:
+        detail = store.get_detail(session_id)
+        meta = detail.meta
+        store.update_meta_fields(session_id, status=SessionStatus.RUNNING, error=None)
+        resume = store.get_resume_upload(session_id)[0].read_bytes() if meta.has_resume else None
+        wizard.start(
+            session_id=session_id,
+            dialogue_bytes=b"",
+            dialogue_filename=meta.dialogue_filename,
+            position=meta.position,
+            resume_bytes=resume,
+            resume_filename=meta.resume_filename,
+            job_description=detail.job_description,
+            resume_notes=detail.resume_notes,
+            title=meta.title,
+            audio_mono=mono,
+            use_raw=use_raw,
+        )
+    except Exception as exc:
+        stage = store.get_meta(session_id).workflow_step
+        logger.warning("录音工作流失败 session=%s stage=%s error_type=%s",
+                       session_id, stage, type(exc).__name__)
+        message = "文稿整理未完成，可重试整理或使用原始转写。" if stage == "audio_cleanup" else "录音上传或识别未完成，请重试。"
+        store.mark_failed(session_id, message)
+    finally:
+        with _audio_jobs_lock:
+            _audio_jobs.discard(session_id)
+
+
+@router.get("/sessions/{session_id}/wizard/audio/status")
+async def audio_status(session_id: str):
+    store = get_session_store()
+    try:
+        meta = store.get_meta(session_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    with _audio_jobs_lock:
+        active = session_id in _audio_jobs
+    return {
+        "active": active,
+        "step": meta.workflow_step,
+        "error": meta.error,
+        "raw_available": (store.artifacts_dir(session_id) / "audio_asr_result.json").exists(),
+    }
+
+
+@router.post("/sessions/{session_id}/wizard/audio/retry")
+async def retry_audio(
+    session_id: str, background_tasks: BackgroundTasks, use_raw: bool = False,
+):
+    store = get_session_store()
+    try:
+        meta = store.get_meta(session_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    if not meta.workflow_step.startswith("audio_"):
+        raise HTTPException(status_code=409, detail="此会话无需重试录音处理")
+    raw_available = (store.artifacts_dir(session_id) / "audio_asr_result.json").exists()
+    if use_raw and not raw_available:
+        raise HTTPException(status_code=409, detail="原始转写尚未生成")
+    mono = False
+    if not raw_available:
+        try:
+            aliyun_credentials()
+            suffix = Path(meta.dialogue_filename or "").suffix.lower()
+            mono = inspect_audio(
+                (store.uploads_dir(session_id) / f"dialogue{suffix}").read_bytes(), suffix,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail="请检查阿里配置或本地录音") from exc
+    _queue_audio(background_tasks, session_id, mono=mono, use_raw=use_raw)
+    return {"session_id": session_id}
 
 
 @router.post("/sessions/{session_id}/wizard/confirm-transcript")

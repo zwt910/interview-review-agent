@@ -20,6 +20,7 @@ _candidates = [
 PROMPTS_DIR = next((p for p in _candidates if p.is_dir()), _pkg_dir)
 
 PROMPT_FILES = {
+    "audio_transcript_cleanup": "audio_transcript_cleanup.txt",
     "resume_summary": "resume_summary.txt",
     "dialogue_organize": "dialogue_organize.txt",  # 兼容旧一站式整理
     "dialogue_transcribe": "dialogue_transcribe.txt",

@@ -14,7 +14,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from config.paths import get_project_root
 
@@ -62,9 +62,39 @@ class StageSetting(BaseModel):
     max_tokens: FieldSetting = Field(default_factory=FieldSetting)
 
 
+class ASRSettings(BaseModel):
+    workspace_id: FieldSetting = Field(default_factory=lambda: FieldSetting(
+        value="llm-qd2nr90muva866v0",
+    ))
+    region: FieldSetting = Field(default_factory=lambda: FieldSetting(value="cn-beijing"))
+    api_key: FieldSetting = Field(default_factory=lambda: FieldSetting(
+        mode="env", env_name="QWEN_API_KEY",
+    ))
+    model: FieldSetting = Field(default_factory=lambda: FieldSetting(
+        value="qwen-audio-3.0-asr-flash-filetrans",
+    ))
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_flat_settings(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        for name in ("workspace_id", "region"):
+            if isinstance(values.get(name), str):
+                if values[name].strip():
+                    values[name] = {"mode": "value", "value": values[name]}
+                else:
+                    del values[name]
+        if "api_key" not in values and values.get("api_key_env"):
+            values["api_key"] = {"mode": "env", "env_name": values["api_key_env"]}
+        return values
+
+
 class UserSettingsFile(BaseModel):
     version: int = 1
     stages: dict[str, StageSetting] = Field(default_factory=dict)
+    asr: ASRSettings = Field(default_factory=ASRSettings)
 
 
 def settings_path() -> Path:
@@ -212,6 +242,7 @@ def settings_public_dict() -> dict[str, Any]:
     return {
         "path": str(settings_path()),
         "stages": {k: data.stages[k].model_dump() for k in STAGES},
+        "asr": data.asr.model_dump(),
         "meta": {
             "stage_labels": STAGE_LABELS,
             "fields": list(STAGE_FIELDS),
@@ -248,6 +279,12 @@ def apply_settings_payload(payload: dict[str, Any]) -> UserSettingsFile:
                     env_name=str(item.get("env_name") or ""),
                 ),
             )
+    asr_raw = payload.get("asr")
+    if isinstance(asr_raw, dict):
+        asr_updates = ASRSettings.model_validate(asr_raw)
+        values = current.asr.model_dump()
+        values.update(asr_updates.model_dump(exclude_unset=True))
+        current.asr = ASRSettings.model_validate(values)
     return save_user_settings(current)
 
 

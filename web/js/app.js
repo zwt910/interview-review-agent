@@ -636,7 +636,9 @@
     }
     const step = detail.meta?.workflow_step || "";
     const st = detail.meta?.status || "";
-    if (
+    if (step.startsWith("audio_")) {
+      renderAudioProgress(id);
+    } else if (
       st === "awaiting_transcript" ||
       (step === "transcript" && detail.cleaned_transcript)
     ) {
@@ -722,7 +724,7 @@
         st === "running" ||
         st === "paused";
       const isPrep = (detail.meta?.kind || "review") === "prep";
-      if (inFlight && !isPrep) startWatchProgress(id);
+      if (inFlight && !isPrep && !detail.meta?.workflow_step?.startsWith("audio_")) startWatchProgress(id);
       else stopWatchProgress();
       closeSidebarOnMobile();
     } catch (e) {
@@ -1864,9 +1866,13 @@
             <input type="text" id="session-position" placeholder="例如：AI 产品经理" maxlength="100" required />
           </div>
           <form id="review-form" class="upload-grid upload-grid--single" autocomplete="off">
+            <div class="mode-toggle" id="dialogue-mode-toggle" role="group" aria-label="面试对话上传方式">
+              <button type="button" class="mode-btn active" data-dialogue-mode="document" aria-pressed="true">上传文稿</button>
+              <button type="button" class="mode-btn" data-dialogue-mode="audio" aria-pressed="false">上传录音</button>
+            </div>
             <div class="file-field" data-drop="dialogue" role="button" tabindex="0" aria-label="上传面试对话">
               <label>面试对话（必填）</label>
-              <div class="hint">仅支持 .docx · 点击整框或拖拽上传</div>
+              <div class="hint" id="dialogue-upload-hint">仅支持 .docx · 点击整框或拖拽上传</div>
               <input type="file" id="file-dialogue" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required tabindex="-1" />
               <div class="file-name" id="name-dialogue"></div>
             </div>
@@ -1958,11 +1964,28 @@
       document.getElementById("name-jd").textContent = jdInput.files[0]?.name || "";
     });
 
+    const dialogueExts = [".docx"];
+    const dialogueModes = document.querySelectorAll("#dialogue-mode-toggle button");
+    dialogueModes.forEach((mode) => mode.addEventListener("click", () => {
+      if (mode.getAttribute("aria-pressed") === "true" || state.generating) return;
+      const audio = mode.dataset.dialogueMode === "audio";
+      dialogueExts.splice(0, dialogueExts.length, ...(audio ? [".mp3", ".m4a", ".wav"] : [".docx"]));
+      dialogueInput.accept = dialogueExts.join(",");
+      dialogueInput.value = "";
+      document.getElementById("name-dialogue").textContent = "";
+      document.getElementById("dialogue-upload-hint").textContent = audio
+        ? "支持 MP3、M4A、WAV，最多 100 MB 和 2 小时。原录音保存在本地会话，并上传至阿里云百炼临时存储用于识别。"
+        : "仅支持 .docx · 点击整框或拖拽上传";
+      dialogueModes.forEach((button) => {
+        button.classList.toggle("active", button === mode);
+        button.setAttribute("aria-pressed", String(button === mode));
+      });
+    }));
     setupDrop(
       document.querySelector('[data-drop="dialogue"]'),
       dialogueInput,
       document.getElementById("name-dialogue"),
-      [".docx"]
+      dialogueExts
     );
     setupDrop(
       document.querySelector('[data-drop="resume"]'),
@@ -2424,6 +2447,66 @@
     };
   }
 
+  function renderAudioProgress(sessionId) {
+    const labels = {
+      audio_uploading: "正在上传录音至阿里云",
+      audio_recognizing: "正在识别录音",
+      audio_cleanup: "正在整理转写文稿",
+    };
+    const base = "/sessions/" + encodeURIComponent(sessionId) + "/wizard/audio/";
+    els.workspace.innerHTML = '<div class="panel empty-state"><p role="status">正在读取录音进度…</p><div></div></div>';
+    const panel = els.workspace.firstElementChild;
+    const status = panel.querySelector("p");
+    const actions = panel.querySelector("div");
+    function addAction(text, action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-primary";
+      button.textContent = text;
+      button.addEventListener("click", action);
+      actions.append(button);
+    }
+    async function poll() {
+      if (!panel.isConnected || state.activeId !== sessionId) return;
+      try {
+        const data = await api(base + "status");
+        if (!panel.isConnected || state.activeId !== sessionId) return;
+        if (!data.step.startsWith("audio_")) {
+          await loadSessions();
+          if (panel.isConnected && state.activeId === sessionId) await openSession(sessionId);
+          return;
+        }
+        if (data.active) {
+          status.textContent = labels[data.step] || "正在处理录音";
+          setTimeout(poll, 2000);
+          return;
+        }
+        status.textContent = data.error || "录音处理已中断，可继续处理。";
+        await loadSessions();
+        addAction(data.raw_available ? "重试整理" : "重试识别", () => retry(false));
+        if (data.raw_available) addAction("使用原始转写", () => retry(true));
+      } catch (e) {
+        status.textContent = e.message || "读取进度失败";
+        addAction("重试查询", () => {
+          actions.replaceChildren();
+          poll();
+        });
+      }
+    }
+    async function retry(useRaw) {
+      actions.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+      try {
+        await api(base + "retry?use_raw=" + useRaw, { method: "POST" });
+        actions.replaceChildren();
+        await poll();
+      } catch (e) {
+        status.textContent = e.message || "重试失败";
+        actions.querySelectorAll("button").forEach((button) => { button.disabled = false; });
+      }
+    }
+    poll();
+  }
+
   async function startWizard() {
     if (state.generating) return;
     const position = document.getElementById("session-position")?.value?.trim() || "";
@@ -2447,7 +2530,22 @@
       return;
     }
     if (!dialogue) {
-      toast("请先选择面试对话 .docx", "error");
+      toast("请先选择面试文稿或录音", "error");
+      return;
+    }
+
+    const audio = document.querySelector('#dialogue-mode-toggle [data-dialogue-mode="audio"]')
+      ?.getAttribute("aria-pressed") === "true";
+    if (audio && !/\.(mp3|m4a|wav)$/i.test(dialogue.name)) {
+      toast("请选择 MP3、M4A 或 WAV 录音", "error");
+      return;
+    }
+    if (!audio && !/\.docx$/i.test(dialogue.name)) {
+      toast("请选择 DOCX 文稿", "error");
+      return;
+    }
+    if (audio && dialogue.size > 100 * 1024 * 1024) {
+      toast("录音文件不能超过 100 MB", "error");
       return;
     }
 
@@ -2463,7 +2561,7 @@
     state.generating = true;
     if (btn) btn.disabled = true;
     if (panel) panel.classList.add("visible");
-    startStageTimer("正在转写文稿（含简历摘要）");
+    startStageTimer(audio ? "正在提交录音" : "正在转写文稿（含简历摘要）");
 
     try {
       const res = await fetch(`${API}/sessions/wizard/start`, { method: "POST", body: fd });
@@ -2471,6 +2569,10 @@
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       stopStageTimer();
       await loadSessions();
+      if (audio) {
+        await openSession(data.session_id);
+        return;
+      }
       renderWizardStep("transcript", data);
       toast("转写完成，请核对", "ok");
     } catch (e) {
@@ -2808,6 +2910,13 @@
 
   // ---------- settings ----------
 
+  const ASR_SETTINGS_FIELDS = [
+    { id: "workspace_id", label: "工作空间 ID", placeholder: "阿里云百炼工作空间 ID", envPlaceholder: "DASHSCOPE_WORKSPACE_ID" },
+    { id: "region", label: "地域", placeholder: "cn-beijing", envPlaceholder: "DASHSCOPE_REGION" },
+    { id: "api_key", label: "API Key", kind: "secret", envPlaceholder: "QWEN_API_KEY" },
+    { id: "model", label: "模型名", envPlaceholder: "QWEN_MODEL" },
+  ];
+
   function emptyField() {
     return { mode: "value", value: "", env_name: "" };
   }
@@ -2835,7 +2944,7 @@
     const isSecret = field.kind === "secret" && mode === "value";
     let inputHtml;
     if (mode === "env") {
-      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="env_name" placeholder="环境变量名，如 interview" value="${escapeHtml(data.env_name)}" autocomplete="off" />`;
+      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="env_name" placeholder="${escapeHtml(field.envPlaceholder ?? "环境变量名，如 interview")}" value="${escapeHtml(data.env_name)}" autocomplete="off" />`;
     } else if (isSecret) {
       inputHtml = `
         <div class="settings-key-row">
@@ -2843,13 +2952,13 @@
           <button type="button" class="settings-key-toggle" data-toggle-for="${inputId}" aria-label="显示或隐藏密钥">显示</button>
         </div>`;
     } else {
-      const ph = field.optional ? "留空则用内置默认" : "";
-      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="value" placeholder="${ph}" value="${escapeHtml(data.value)}" autocomplete="off" />`;
+      const ph = field.placeholder ?? (field.optional ? "留空则用内置默认" : "");
+      inputHtml = `<input type="text" id="${inputId}" data-stage="${stageId}" data-field="${field.id}" data-part="value" placeholder="${escapeHtml(ph)}" value="${escapeHtml(data.value)}" autocomplete="off" />`;
     }
     return `
       <div class="settings-field" data-stage="${stageId}" data-field="${field.id}">
         <div class="settings-field-label">
-          <span>${escapeHtml(field.label)}</span>
+          <label for="${inputId}">${escapeHtml(field.label)}</label>
           <div class="settings-mode" role="group" aria-label="配置方式">
             <button type="button" class="${mode === "value" ? "active" : ""}" data-mode-set="value" data-stage="${stageId}" data-field="${field.id}">手填</button>
             <button type="button" class="${mode === "env" ? "active" : ""}" data-mode-set="env" data-stage="${stageId}" data-field="${field.id}">变量名</button>
@@ -2859,28 +2968,34 @@
       </div>`;
   }
 
-  function collectSettingsFromDom() {
-    const stages = normalizeStages(state._settingsDraft || {});
-    SETTINGS_STAGES.forEach(({ id: stageId }) => {
-      SETTINGS_FIELDS.forEach(({ id: fieldId }) => {
+  function readSettingsFields(stageId, fields, draft) {
+    return Object.fromEntries(fields.map(({ id: fieldId }) => {
+        const prev = draft[fieldId] || emptyField();
         const wrap = els.workspace.querySelector(
           `.settings-field[data-stage="${stageId}"][data-field="${fieldId}"]`
         );
-        if (!wrap) return;
+        if (!wrap) return [fieldId, prev];
         const modeBtn = wrap.querySelector(".settings-mode button.active");
         const mode = modeBtn?.getAttribute("data-mode-set") === "env" ? "env" : "value";
         const valueEl = wrap.querySelector('[data-part="value"]');
         const envEl = wrap.querySelector('[data-part="env_name"]');
-        const prev = stages[stageId][fieldId];
-        stages[stageId][fieldId] = {
+        return [fieldId, {
           mode,
           value: valueEl ? valueEl.value : prev.value,
           env_name: envEl ? envEl.value.trim() : prev.env_name,
-        };
-      });
+        }];
+    }));
+  }
+
+  function collectSettingsFromDom() {
+    const stages = normalizeStages(state._settingsDraft || {});
+    SETTINGS_STAGES.forEach(({ id }) => {
+      stages[id] = readSettingsFields(id, SETTINGS_FIELDS, stages[id]);
     });
     state._settingsDraft = stages;
-    return { stages };
+    const asr = readSettingsFields("asr", ASR_SETTINGS_FIELDS, state.asrSettings || {});
+    state.asrSettings = asr;
+    return { stages, asr };
   }
 
   function bindSettingsInteractions() {
@@ -2890,7 +3005,8 @@
         const fieldId = btn.getAttribute("data-field");
         const mode = btn.getAttribute("data-mode-set");
         const snap = collectSettingsFromDom();
-        snap.stages[stageId][fieldId].mode = mode === "env" ? "env" : "value";
+        const fields = stageId === "asr" ? snap.asr : snap.stages[stageId];
+        fields[fieldId].mode = mode === "env" ? "env" : "value";
         paintSettingsForm(snap.stages, state._settingsPath || "");
       });
     });
@@ -2915,6 +3031,7 @@
           body: JSON.stringify(payload),
         });
         state._settingsPath = data.path || state._settingsPath;
+        state.asrSettings = data.asr || {};
         toast("设置已保存，立即生效", "ok");
         paintSettingsForm(normalizeStages(data.stages), data.path || "");
       } catch (e) {
@@ -2944,6 +3061,12 @@
         <p class="settings-intro">按环节配置大模型连接信息。每个字段可选手填明文，或填写环境变量名由软件读取。保存后立即生效，无需重启。</p>
         ${path ? `<p class="settings-path">配置文件：${escapeHtml(path)}</p>` : ""}
         ${stageHtml}
+        <section class="settings-stage" aria-label="阿里云录音识别">
+          <h3>阿里云录音识别</h3>
+          ${ASR_SETTINGS_FIELDS.map((field) =>
+            renderSettingsField("asr", field, state.asrSettings?.[field.id] || emptyField())
+          ).join("")}
+        </section>
         <div class="settings-actions">
           <button type="button" class="btn-primary" id="btn-settings-save">保存</button>
           <button type="button" class="btn-ghost" id="btn-settings-back">返回</button>
@@ -2960,6 +3083,7 @@
     closeSidebarOnMobile();
     try {
       const data = await api("/settings");
+      state.asrSettings = data.asr || {};
       paintSettingsForm(normalizeStages(data.stages), data.path || "");
     } catch (e) {
       els.workspace.innerHTML = `<div class="panel empty-state">无法加载设置：${escapeHtml(e.message || String(e))}</div>`;

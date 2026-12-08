@@ -83,7 +83,7 @@ class LLMClient:
             kwargs["reasoning_effort"] = self.config.reasoning_effort
         return kwargs
 
-    def _content_or_raise(self, resp: Any, *, attempt: int, elapsed: float) -> str:
+    def _content_or_raise(self, resp: Any, *, attempt: int, elapsed: float, require_complete: bool = False) -> str:
         choice = resp.choices[0]
         message = choice.message
         content, reasoning, _ = _extract_message_text(message)
@@ -95,6 +95,9 @@ class LLMClient:
                 f" prompt_tokens={getattr(usage, 'prompt_tokens', '?')}"
                 f" completion_tokens={getattr(usage, 'completion_tokens', '?')}"
             )
+
+        if require_complete and finish == "length":
+            raise RuntimeError("模型输出达到长度上限，文稿未整理完整")
 
         if content:
             logger.info(
@@ -152,6 +155,7 @@ class LLMClient:
         system: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        require_complete: bool = False,
     ) -> str:
         self._ensure_api_key()
         last_err: Optional[Exception] = None
@@ -181,7 +185,8 @@ class LLMClient:
                     )
                 )
                 return self._content_or_raise(
-                    resp, attempt=attempt, elapsed=time.perf_counter() - started
+                    resp, attempt=attempt, elapsed=time.perf_counter() - started,
+                    require_complete=require_complete,
                 )
             except Exception as e:
                 last_err = e

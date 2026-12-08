@@ -5,11 +5,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 import time
 import uuid
 from typing import Optional
 
+from config.asr_config import TEXT_OUTPUT_TOKENS
+from prompts import render_prompt
+from src.services.aliyun_asr import RecognitionFailed, recognize, render_raw_transcript, transcript_segments
 from src.llm.client import get_llm_client_for
 from src.models.schemas import ResumeSummary
 from src.models.session import SessionMeta, SessionStatus, default_session_title
@@ -48,13 +53,17 @@ class ParseWizard:
         job_description: str = "",
         resume_notes: str = "",
         title: Optional[str] = None,
+        session_id: Optional[str] = None,
+        audio_mono: Optional[bool] = None,
+        use_raw: bool = False,
+        prepare_only: bool = False,
     ) -> dict:
         """上传并完成：解析 + 简历摘要 + 文稿转写。返回可编辑转写稿。"""
         position = (position or "").strip()
         if not position:
             raise ValueError("面试岗位为必填项")
 
-        session_id = uuid.uuid4().hex[:12]
+        session_id = session_id or uuid.uuid4().hex[:12]
         set_session_id(session_id)
         warnings: list[str] = []
         jd_text = (job_description or "").strip()
@@ -78,56 +87,70 @@ class ParseWizard:
             len(notes),
         )
 
-        meta = self.store.create(
-            session_id=session_id,
-            title=title,
-            dialogue_filename=dialogue_filename,
-            resume_filename=resume_filename,
-            position=position,
-            has_job_description=bool(jd_text),
-            has_resume_notes=bool(notes),
-        )
-        self.store.save_upload(
-            session_id, filename=dialogue_filename, data=dialogue_bytes, kind="dialogue"
-        )
-        if resume_bytes and resume_filename:
+        is_audio = audio_mono is not None
+        if not self.store.exists(session_id):
+            meta = self.store.create(
+                session_id=session_id,
+                title=title,
+                dialogue_filename=dialogue_filename,
+                resume_filename=resume_filename,
+                position=position,
+                has_job_description=bool(jd_text),
+                has_resume_notes=bool(notes),
+            )
             self.store.save_upload(
-                session_id, filename=resume_filename, data=resume_bytes, kind="resume"
+                session_id, filename=dialogue_filename, data=dialogue_bytes, kind="dialogue"
             )
-        if jd_text:
-            self.store.save_text_artifact(session_id, "job_description.txt", jd_text)
-        if notes:
-            self.store.save_text_artifact(session_id, "resume_notes.txt", notes)
-            try:
-                get_resume_notes_history_store().add(notes)
-            except Exception:
-                logger.exception(
-                    with_ctx("写入简历注释历史失败（不影响主流程）", session_id=session_id)
+            if resume_bytes and resume_filename:
+                self.store.save_upload(
+                    session_id, filename=resume_filename, data=resume_bytes, kind="resume"
                 )
+            if jd_text:
+                self.store.save_text_artifact(session_id, "job_description.txt", jd_text)
+            if notes:
+                self.store.save_text_artifact(session_id, "resume_notes.txt", notes)
+                try:
+                    get_resume_notes_history_store().add(notes)
+                except Exception:
+                    logger.exception(
+                        with_ctx("写入简历注释历史失败（不影响主流程）", session_id=session_id)
+                    )
 
-        try:
-            dialogue_parse = extract_text_from_file(
-                dialogue_bytes, dialogue_filename, kind="dialogue"
+        if prepare_only:
+            self.store.update_meta_fields(
+                session_id, status=SessionStatus.RUNNING, workflow_step="audio_uploading"
             )
-        except ParseError as e:
-            self.store.mark_failed(session_id, e.message)
-            logger.exception(
-                with_ctx("向导启动失败：对话解析 session=%s", session_id=session_id),
-                session_id,
-            )
-            raise ValueError(f"对话解析失败：{e.message}") from e
+            return {"session_id": session_id}
 
-        warnings.extend(dialogue_parse.warnings)
-        dialogue_text = dialogue_parse.text
-        self.store.save_text_artifact(session_id, "dialogue_raw.txt", dialogue_text)
+        if is_audio:
+            dialogue_text = self._read_or_recognize_audio(session_id, dialogue_filename, audio_mono)
+        else:
+            try:
+                dialogue_parse = extract_text_from_file(
+                    dialogue_bytes, dialogue_filename, kind="dialogue"
+                )
+            except ParseError as e:
+                self.store.mark_failed(session_id, e.message)
+                logger.exception(
+                    with_ctx("向导启动失败：对话解析 session=%s", session_id=session_id),
+                    session_id,
+                )
+                raise ValueError(f"对话解析失败：{e.message}") from e
+
+            warnings.extend(dialogue_parse.warnings)
+            dialogue_text = dialogue_parse.text
+            self.store.save_text_artifact(session_id, "dialogue_raw.txt", dialogue_text)
         logger.info(
             with_ctx("对话解析完成 chars=%s warnings=%s", session_id=session_id),
             len(dialogue_text),
-            len(dialogue_parse.warnings),
+            len(warnings),
         )
 
         resume_summary: Optional[ResumeSummary] = None
-        if resume_bytes and resume_filename:
+        has_cached_resume = is_audio and (
+            self.store.artifacts_dir(session_id) / "resume_summary.json"
+        ).exists()
+        if resume_bytes and resume_filename and not has_cached_resume:
             t_resume = time.perf_counter()
             try:
                 resume_parse = extract_text_from_file(
@@ -167,7 +190,7 @@ class ParseWizard:
                     with_ctx("简历解析失败：%s", session_id=session_id),
                     e.message,
                 )
-        else:
+        elif not resume_filename:
             warnings.append("未上传简历")
             if notes:
                 logger.info(
@@ -181,9 +204,13 @@ class ParseWizard:
         t_tx = time.perf_counter()
         logger.info(with_ctx("向导转写开始", session_id=session_id))
         try:
-            transcript = transcribe_dialogue(
-                dialogue_text, client=get_llm_client_for("dialogue")
-            )
+            if is_audio:
+                self.store.update_meta_fields(session_id, workflow_step="audio_cleanup")
+                transcript = dialogue_text if use_raw else self._clean_audio(session_id)
+            else:
+                transcript = transcribe_dialogue(
+                    dialogue_text, client=get_llm_client_for("dialogue")
+                )
         except Exception:
             logger.exception(with_ctx("向导转写失败", session_id=session_id))
             raise
@@ -202,6 +229,7 @@ class ParseWizard:
             status=SessionStatus.AWAITING_TRANSCRIPT,
             workflow_step="transcript",
             title=final_title,
+            error=None,
             warnings=warnings,
         )
 
@@ -223,6 +251,60 @@ class ParseWizard:
             "warnings": warnings,
             "message": "请核对转写文稿，可编辑后点击下一步",
         }
+
+    def _read_or_recognize_audio(self, session_id: str, filename: str, mono: bool) -> str:
+        artifacts = self.store.artifacts_dir(session_id)
+        raw_result = artifacts / "audio_asr_result.json"
+        task_file = artifacts / "audio_asr_task.txt"
+        if raw_result.exists():
+            data = json.loads(raw_result.read_text(encoding="utf-8"))
+        else:
+            task_id = task_file.read_text(encoding="utf-8").strip() if task_file.exists() else ""
+
+            def save_task(value: str) -> None:
+                self.store.save_text_artifact(session_id, task_file.name, value)
+                self.store.update_meta_fields(session_id, workflow_step="audio_recognizing")
+
+            self.store.update_meta_fields(
+                session_id, workflow_step="audio_recognizing" if task_id else "audio_uploading"
+            )
+            path = self.store.uploads_dir(session_id) / f"dialogue{Path(filename).suffix.lower()}"
+            try:
+                data = recognize(path, mono=mono, task_id=task_id, on_task=save_task)
+            except RecognitionFailed:
+                task_file.unlink(missing_ok=True)
+                raise
+            if not transcript_segments(data):
+                task_file.unlink(missing_ok=True)
+                raise ValueError("录音中没有识别到可用的对话")
+            self.store.save_json_artifact(session_id, raw_result.name, data)
+
+        raw = render_raw_transcript(transcript_segments(data))
+        self.store.save_text_artifact(session_id, "dialogue_raw.txt", raw)
+        return raw
+
+    def _clean_audio(self, session_id: str) -> str:
+        path = self.store.artifacts_dir(session_id) / "audio_asr_result.json"
+        segments = transcript_segments(json.loads(path.read_text(encoding="utf-8")))
+        llm = get_llm_client_for("dialogue")
+        chunks: list[list[dict]] = [[]]
+        size = 0
+        for segment in segments:
+            segment_size = len(segment["text"]) + 100
+            if size + segment_size > 6000 and chunks[-1]:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(segment)
+            size += segment_size
+        cleaned = []
+        for chunk in chunks:
+            prompt = render_prompt(
+                "audio_transcript_cleanup", segments_json=json.dumps(chunk, ensure_ascii=False)
+            )
+            cleaned.append(llm.chat(
+                prompt, temperature=0.1, max_tokens=TEXT_OUTPUT_TOKENS, require_complete=True,
+            ))
+        return "\n\n".join(cleaned)
 
     @staticmethod
     def _norm_text(s: str) -> str:
