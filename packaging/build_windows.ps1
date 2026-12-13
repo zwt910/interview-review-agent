@@ -3,7 +3,21 @@
 #   powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 # Keep this script ASCII-only; Chinese user text lives in README_portable.txt
 
+param(
+    [string]$ActivationUrl = $env:INTERVIEW_ACTIVATION_URL,
+    [string]$ActivationPublicKey = $env:INTERVIEW_ACTIVATION_PUBLIC_KEY
+)
+
 $ErrorActionPreference = "Stop"
+$ParsedActivationUrl = $null
+if (-not [Uri]::TryCreate($ActivationUrl, [UriKind]::Absolute, [ref]$ParsedActivationUrl) -or
+    $ParsedActivationUrl.Scheme -ne "https" -or -not $ParsedActivationUrl.Host -or
+    $ParsedActivationUrl.UserInfo -or $ParsedActivationUrl.Query -or $ParsedActivationUrl.Fragment) {
+    throw "Provide an HTTPS activation service URL using -ActivationUrl or INTERVIEW_ACTIVATION_URL."
+}
+if ($ActivationPublicKey.Trim() -notmatch '\A[0-9a-fA-F]{64}\z') {
+    throw "Provide the seller tool's public key using -ActivationPublicKey or INTERVIEW_ACTIVATION_PUBLIC_KEY."
+}
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
@@ -34,6 +48,8 @@ if (-not (Test-Path $Exe)) {
 
 $CfgDir = Join-Path $Out "config"
 New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $CfgDir "activation-url.txt"), $ActivationUrl.Trim())
+[System.IO.File]::WriteAllText((Join-Path $CfgDir "activation-public-key.txt"), $ActivationPublicKey.Trim())
 
 $TemplatePath = Join-Path $Root "config\settings.example.json"
 $OutSettings = Join-Path $CfgDir "settings.json"

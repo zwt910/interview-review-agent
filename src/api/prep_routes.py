@@ -6,10 +6,11 @@ import logging
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import Depends, APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from src.api.activation import require_activation
 from src.api.routes import (
     _read_upload,
     _require_api_key_configured,
@@ -74,7 +75,7 @@ def _http(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=f"内部错误：{exc}")
 
 
-@router.post("/sessions/prep/start")
+@router.post("/sessions/prep/start", dependencies=[Depends(require_activation)])
 async def prep_start(
     position: str = Form(...),
     resume: UploadFile = File(...),
@@ -108,7 +109,7 @@ async def prep_start(
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
 
 
-@router.post("/sessions/{session_id}/prep/draft")
+@router.post("/sessions/{session_id}/prep/draft", dependencies=[Depends(require_activation)])
 async def prep_generate_draft(session_id: str, body: PrepGenerateBody):
     """按范围只生成题干，替换当前未确认草稿，不覆盖已确认的题。"""
     _require_api_key_configured()
@@ -142,7 +143,7 @@ async def prep_clear_draft(session_id: str):
     return _payload(session_id, state)
 
 
-@router.post("/sessions/{session_id}/prep/confirm")
+@router.post("/sessions/{session_id}/prep/confirm", dependencies=[Depends(require_activation)])
 async def prep_confirm(session_id: str, body: PrepConfirmBody):
     """确认题干后才分析。单题失败保留题干，其它题继续。"""
     _require_api_key_configured()
@@ -156,7 +157,7 @@ async def prep_confirm(session_id: str, body: PrepConfirmBody):
     return _payload(session_id, state)
 
 
-@router.post("/sessions/{session_id}/prep/questions/{qid}/retry")
+@router.post("/sessions/{session_id}/prep/questions/{qid}/retry", dependencies=[Depends(require_activation)])
 async def prep_retry(session_id: str, qid: str):
     _require_api_key_configured()
     set_session_id(session_id)
@@ -191,7 +192,7 @@ async def prep_thought(session_id: str, qid: str, body: PrepThoughtBody):
     return _payload(session_id, state)
 
 
-@router.post("/sessions/{session_id}/prep/questions/{qid}/revise")
+@router.post("/sessions/{session_id}/prep/questions/{qid}/revise", dependencies=[Depends(require_activation)])
 async def prep_revise(session_id: str, qid: str, body: PrepReviseBody):
     _require_api_key_configured()
     set_session_id(session_id)
@@ -206,7 +207,7 @@ async def prep_revise(session_id: str, qid: str, body: PrepReviseBody):
     return _payload(session_id, state)
 
 
-@router.post("/sessions/{session_id}/prep/questions/{qid}/followup")
+@router.post("/sessions/{session_id}/prep/questions/{qid}/followup", dependencies=[Depends(require_activation)])
 async def prep_followup(session_id: str, qid: str, body: PrepFollowupBody):
     _require_api_key_configured()
     set_session_id(session_id)

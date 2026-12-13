@@ -171,6 +171,53 @@ class PrepState(BaseModel):
     questions: list[PrepQuestion] = Field(default_factory=list)
 
 
+class MemoryVersion(BaseModel):
+    """凭记忆复盘：某一题卡在某一版分析时的快照。"""
+
+    version: int = 1
+    question: str = ""
+    recall: str = ""
+    unanswered: bool = False
+    assessment_point: str = ""
+    issues: list[str] = Field(default_factory=list)
+    answer_text: str = ""
+    # reasonable = 合理回答；suggested = 建议回答
+    answer_kind: str = "suggested"
+    revealed: bool = False
+    user_feedback: str = ""
+    based_on_version: Optional[int] = None
+    created_at: str = ""
+    success: bool = True
+    error: Optional[str] = None
+
+
+class MemoryCard(BaseModel):
+    """用户写下的一道题。当前题干、当前回忆和「没答上来」与历史版本分开。"""
+
+    id: str
+    question: str = ""
+    recall: str = ""
+    unanswered: bool = False
+    # draft | queued | analyzing | ready | failed
+    status: str = "draft"
+    needs_run: bool = False
+    versions: list[MemoryVersion] = Field(default_factory=list)
+    error: Optional[str] = None
+    created_at: str = ""
+
+
+class MemoryState(BaseModel):
+    """一场凭记忆复盘。打开历史时只读这份落盘数据，不调用模型。"""
+
+    # cards | confirm | analyzing | paused | done
+    phase: str = "cards"
+    confirmed: bool = False
+    recalled_count: int = 0
+    question_only_count: int = 0
+    answer_without_resume: bool = True
+    cards: list[MemoryCard] = Field(default_factory=list)
+
+
 class PipelineResult(BaseModel):
     """端到端流水线输出。"""
 

@@ -15,12 +15,15 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Optional
 
+from anyio import CancelScope
+
 from config.llm_config import get_settings
 from src.llm.client import get_llm_client_for
 from src.models.schemas import AnalysisResult, PipelineResult, ResumeSummary
 from src.models.session import SessionMeta, SessionStatus, default_session_title
 from src.parsers.dispatcher import extract_text_from_file
 from src.parsers.exceptions import ParseError
+from src.pipeline.adaptive_concurrency import AdaptiveConcurrencyGate
 from src.pipeline.analysis_control import acquire_controller, release_controller
 from src.pipeline.events import (
     DoneEvent,
@@ -36,7 +39,10 @@ from src.services.dialogue_organize import organize_dialogue
 from src.services.qa_analyzer import _analyze_one
 from src.services.qa_splitter import split_qa_markdown
 from src.services.report_generator import generate_review_markdown
-from src.services.context_compress import load_or_build_analysis_context
+from src.services.context_compress import (
+    load_or_build_analysis_context_async,
+)
+from src.services.review_insights import start_single
 from src.services.resume_summary import summarize_resume
 from src.storage.resume_notes_history import get_resume_notes_history_store
 from src.storage.session_store import SessionStore, get_session_store
@@ -44,6 +50,20 @@ from src.utils.request_context import set_session_id, with_ctx
 from src.utils.resume_notes import normalize_resume_notes
 
 logger = logging.getLogger(__name__)
+
+
+def _make_rate_limit_callback(session_id: str, gate: AdaptiveConcurrencyGate):
+    async def notify_rate_limit() -> None:
+        previous = gate.limit
+        current = await gate.reduce_limit()
+        if current < previous:
+            logger.warning(
+                with_ctx("模型限流，逐题分析并发立即下调 from=%s to=%s", session_id=session_id),
+                previous,
+                current,
+            )
+
+    return notify_rate_limit
 
 
 class InterviewReviewPipeline:
@@ -194,7 +214,7 @@ class InterviewReviewPipeline:
 
             # ---- 3/4 逐题分析（完成一题推一题）----
             yield ProgressEvent(step=3, label="正在压缩分析上下文", session_id=session_id)
-            ctx = load_or_build_analysis_context(
+            ctx = await load_or_build_analysis_context_async(
                 self.store,
                 session_id,
                 resume_summary=resume_summary,
@@ -205,12 +225,13 @@ class InterviewReviewPipeline:
             yield ProgressEvent(step=3, label="正在逐题分析", session_id=session_id)
 
             llm = get_llm_client_for("analysis")
-            semaphore = asyncio.Semaphore(self.settings.qa_analysis_concurrency)
+            semaphore = AdaptiveConcurrencyGate(self.settings.qa_analysis_concurrency)
             total = len(qa_items)
             results_slot: list[Optional[AnalysisResult]] = [None] * total
             completed = 0
             lock = asyncio.Lock()
             pending_events: asyncio.Queue[QADoneEvent] = asyncio.Queue()
+            on_rate_limit = _make_rate_limit_callback(session_id, semaphore)
 
             async def _run(idx: int, qa) -> None:
                 nonlocal completed
@@ -222,7 +243,10 @@ class InterviewReviewPipeline:
                     resume_notes=ctx.resume_notes,
                     client=llm,
                     semaphore=semaphore,
+                    on_rate_limit=on_rate_limit,
                 )
+                if analysis.success:
+                    await semaphore.note_success()
                 results_slot[idx] = analysis
                 if save_session:
                     self.store.append_analysis(session_id, analysis)
@@ -282,6 +306,7 @@ class InterviewReviewPipeline:
                     title=final_title,
                     job_description=jd_text,
                 )
+                start_single(self.store, session_id)
 
             logger.info(
                 "流水线完成 session=%s qa=%s elapsed=%.2fs",
@@ -323,6 +348,7 @@ class InterviewReviewPipeline:
         controller = None
         workers: list[asyncio.Task] = []
         stream_outcome = "unknown"
+        entered_analysis = False
         set_session_id(session_id)
         try:
             if not self.store.exists(session_id):
@@ -346,6 +372,7 @@ class InterviewReviewPipeline:
                 status=SessionStatus.ANALYZING,
                 workflow_step="analyzing",
             )
+            entered_analysis = True
 
             logger.info(
                 with_ctx(
@@ -368,7 +395,7 @@ class InterviewReviewPipeline:
                 position=position,
             )
             yield ProgressEvent(step=3, label="正在压缩分析上下文", session_id=session_id)
-            ctx = load_or_build_analysis_context(
+            ctx = await load_or_build_analysis_context_async(
                 self.store,
                 session_id,
                 resume_summary=resume_summary,
@@ -376,8 +403,6 @@ class InterviewReviewPipeline:
                 resume_notes=notes,
                 position=position,
             )
-            yield ProgressEvent(step=3, label="正在逐题分析", session_id=session_id)
-
             qa_items = split_qa_markdown(qa_md)
             for qa in qa_items:
                 warnings.extend(f"{qa.id}: {w}" for w in qa.flags.warnings)
@@ -430,10 +455,12 @@ class InterviewReviewPipeline:
                 analyses = [results_by_id[q.id] for q in qa_items if q.id in results_by_id]
             else:
                 controller = await acquire_controller(session_id)
+                yield ProgressEvent(step=3, label="正在逐题分析", session_id=session_id, can_pause=True)
                 pending_list = list(pending_indices)
                 claim_lock = asyncio.Lock()
                 completed_lock = asyncio.Lock()
-                slot_sem = asyncio.Semaphore(conc)
+                slot_sem = AdaptiveConcurrencyGate(conc)
+                on_rate_limit = _make_rate_limit_callback(session_id, slot_sem)
                 logger.info(
                     with_ctx(
                         "启动分析 worker concurrency=%s pending=%s",
@@ -449,74 +476,87 @@ class InterviewReviewPipeline:
                         await controller.wait_while_paused()
                         if controller.is_closed:
                             return
-                        async with claim_lock:
-                            if not pending_list:
+                        await slot_sem.acquire()
+                        try:
+                            # 等待并发槽期间可能收到暂停，拿到槽后必须再次检查。
+                            await controller.wait_while_paused()
+                            if controller.is_closed:
                                 return
                             if controller.is_paused:
                                 continue
-                            idx = pending_list.pop(0)
+                            async with claim_lock:
+                                if not pending_list:
+                                    return
+                                if controller.is_paused:
+                                    continue
+                                idx = pending_list.pop(0)
 
-                        qa = qa_items[idx]
-                        t_qa = time.perf_counter()
-                        logger.info(
-                            with_ctx(
-                                "开始分析题目 index=%s qa_id=%s remaining_after_claim=%s",
-                                session_id=session_id,
-                            ),
-                            idx,
-                            qa.id,
-                            len(pending_list),
-                        )
-                        analysis = await _analyze_one(
-                            qa,
-                            resume_summary_json=ctx.resume_json,
-                            position=position,
-                            job_description=ctx.job_description,
-                            resume_notes=ctx.resume_notes,
-                            client=llm,
-                            semaphore=slot_sem,
-                        )
-                        if controller.is_closed:
+                            qa = qa_items[idx]
+                            t_qa = time.perf_counter()
                             logger.info(
                                 with_ctx(
-                                    "题目分析完成但控制器已关闭，丢弃落盘 index=%s qa_id=%s",
+                                    "开始分析题目 index=%s qa_id=%s remaining_after_claim=%s",
                                     session_id=session_id,
                                 ),
                                 idx,
                                 qa.id,
+                                len(pending_list),
                             )
-                            return
-                        results_by_id[qa.id] = analysis
-                        self.store.append_analysis(session_id, analysis)
-                        async with completed_lock:
-                            completed += 1
-                            done_count = completed
-                        logger.info(
-                            with_ctx(
-                                "题目分析完成 index=%s qa_id=%s success=%s "
-                                "progress=%s/%s elapsed=%.2fs",
-                                session_id=session_id,
-                            ),
-                            idx,
-                            qa.id,
-                            analysis.success,
-                            done_count,
-                            total,
-                            time.perf_counter() - t_qa,
-                        )
-                        await controller.bridge.put(
-                            (
-                                "qa",
-                                QADoneEvent(
+                            analysis = await _analyze_one(
+                                qa,
+                                resume_summary_json=ctx.resume_json,
+                                position=position,
+                                job_description=ctx.job_description,
+                                resume_notes=ctx.resume_notes,
+                                client=llm,
+                                on_rate_limit=on_rate_limit,
+                            )
+                            if analysis.success:
+                                await slot_sem.note_success()
+                            if controller.is_closed:
+                                logger.info(
+                                    with_ctx(
+                                        "题目分析完成但控制器已关闭，丢弃落盘 index=%s qa_id=%s",
+                                        session_id=session_id,
+                                    ),
+                                    idx,
+                                    qa.id,
+                                )
+                                return
+                            results_by_id[qa.id] = analysis
+                            self.store.append_analysis(session_id, analysis)
+                            async with completed_lock:
+                                completed += 1
+                                done_count = completed
+                            logger.info(
+                                with_ctx(
+                                    "题目分析完成 index=%s qa_id=%s success=%s "
+                                    "progress=%s/%s elapsed=%.2fs",
                                     session_id=session_id,
-                                    index=idx,
-                                    completed_count=done_count,
-                                    total_count=total,
-                                    qa=qa,
-                                    analysis=analysis,
                                 ),
+                                idx,
+                                qa.id,
+                                analysis.success,
+                                done_count,
+                                total,
+                                time.perf_counter() - t_qa,
                             )
-                        )
+                            await controller.bridge.put(
+                                (
+                                    "qa",
+                                    QADoneEvent(
+                                        session_id=session_id,
+                                        index=idx,
+                                        completed_count=done_count,
+                                        total_count=total,
+                                        qa=qa,
+                                        analysis=analysis,
+                                    ),
+                                )
+                            )
+                        finally:
+                            await slot_sem.release()
+
 
                 workers = [
                     asyncio.create_task(_worker(), name=f"analyze-{session_id}-{n}")
@@ -602,6 +642,7 @@ class InterviewReviewPipeline:
                 job_description=jd_text,
             )
             self.store.update_meta_fields(session_id, workflow_step="done")
+            start_single(self.store, session_id)
 
             success_n = sum(1 for a in analyses if a.success)
             logger.info(
@@ -657,12 +698,17 @@ class InterviewReviewPipeline:
                 stream_outcome,
                 time.perf_counter() - t0,
             )
-            for t in workers:
-                if not t.done():
-                    t.cancel()
-            if workers:
-                await asyncio.gather(*workers, return_exceptions=True)
-            await release_controller(session_id)
+            with CancelScope(shield=True):
+                for t in workers:
+                    if not t.done():
+                        t.cancel()
+                if workers:
+                    await asyncio.gather(*workers, return_exceptions=True)
+                if controller is not None:
+                    await release_controller(session_id)
+                if entered_analysis and stream_outcome in {"unknown", "cancelled"} and self.store.exists(session_id):
+                    if self.store.get_meta(session_id).status == SessionStatus.ANALYZING:
+                        self.store.update_meta_fields(session_id, status=SessionStatus.PAUSED)
 
     async def run_async(self, **kwargs) -> tuple[PipelineResult, Optional[SessionMeta]]:
         """兼容旧入口：消费流至 done。"""
@@ -692,4 +738,12 @@ class InterviewReviewPipeline:
         return result, detail.meta
 
     def run(self, **kwargs) -> tuple[PipelineResult, Optional[SessionMeta]]:
-        return asyncio.run(self.run_async(**kwargs))
+        async def run_and_finish_summary() -> tuple[PipelineResult, Optional[SessionMeta]]:
+            result, meta = await self.run_async(**kwargs)
+            if meta:
+                task = start_single(self.store, meta.session_id)
+                if task:
+                    await task
+            return result, meta
+
+        return asyncio.run(run_and_finish_summary())

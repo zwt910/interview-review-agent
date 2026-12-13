@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -22,6 +23,16 @@ from config.llm_config import LLMStage, get_llm_config, get_llm_config_for
 from src.utils.request_context import with_ctx
 
 logger = logging.getLogger(__name__)
+
+
+def is_rate_limit_error(error: object) -> bool:
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(error, "response", None), "status_code", None)
+    if status_code == 429:
+        return True
+    text = str(error or "").casefold()
+    return any(token in text for token in ("429", "too many requests", "rate limit"))
 
 
 def _extract_message_text(message: Any) -> tuple[str, str, Optional[str]]:
@@ -209,10 +220,12 @@ class LLMClient:
         system: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        on_rate_limit: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> str:
         self._ensure_api_key()
         last_err: Optional[Exception] = None
         prompt_len = len(prompt or "")
+        rate_limit_notified = False
         for attempt in range(1, self.config.max_retries + 1):
             started = time.perf_counter()
             try:
@@ -250,6 +263,16 @@ class LLMClient:
                     elapsed,
                     e,
                 )
+                if (
+                    on_rate_limit is not None
+                    and not rate_limit_notified
+                    and is_rate_limit_error(e)
+                ):
+                    rate_limit_notified = True
+                    try:
+                        await on_rate_limit()
+                    except Exception:
+                        logger.exception("立即降低分析并发失败")
                 if attempt < self.config.max_retries:
                     await asyncio.sleep(min(2 ** attempt, 8))
         raise RuntimeError(self._format_call_error(last_err))

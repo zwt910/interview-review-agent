@@ -15,6 +15,7 @@ class ProgressEvent(BaseModel):
     total: int = 4
     label: str
     skipped: bool = False
+    can_pause: bool = False
     session_id: str = ""
 
 

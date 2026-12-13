@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +16,7 @@ from mutagen import File as open_audio
 from mutagen import MutagenError
 
 from config.asr_config import MAX_AUDIO_SECONDS, aliyun_credentials
+from config.paths import get_resource_root, is_packaged
 
 
 def inspect_audio(data: bytes, suffix: str) -> bool:
@@ -28,6 +31,50 @@ def inspect_audio(data: bytes, suffix: str) -> bool:
     if audio.info.length > MAX_AUDIO_SECONDS:
         raise ValueError("录音时长不能超过 2 小时")
     return audio.info.channels == 1
+
+
+def _ffmpeg_executable() -> str:
+    if is_packaged():
+        bundled = sorted(path for path in (get_resource_root() / "audio_tools").glob("ffmpeg*")
+                         if path.is_file())
+        if bundled:
+            return str(bundled[0])
+        raise RuntimeError("发行包缺少录音转换工具")
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        return get_ffmpeg_exe()
+    except (ImportError, RuntimeError) as error:
+        raise RuntimeError("无法找到录音转换工具，请安装应用依赖") from error
+
+
+def prepare_mono_audio(source: Path, target: Path) -> Path:
+    """把同一音轨的各个声道混为单声道，保留原音频。"""
+    if target.is_file():
+        return target
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".m4a", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        subprocess.run(
+            [
+                _ffmpeg_executable(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", str(source), "-map", "0:a:0", "-vn",
+                "-ac", "1", "-ar", "24000", "-c:a", "aac", "-b:a", "64k", str(temporary),
+            ],
+            check=True,
+            timeout=300,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if not inspect_audio(temporary.read_bytes(), ".m4a"):
+            raise ValueError("输出仍含多个声道")
+        temporary.replace(target)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RuntimeError("录音无法转换为单声道") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 def _response_json(response: httpx.Response, stage: str) -> dict:
@@ -79,7 +126,6 @@ class RecognitionFailed(RuntimeError):
 def recognize(
     path: Path,
     *,
-    mono: bool,
     task_id: str,
     on_task: Callable[[str], None],
 ) -> dict:
@@ -88,9 +134,9 @@ def recognize(
     with httpx.Client(timeout=60) as client:
         if not task_id:
             file_url = _upload(client, path, headers, model)
-            parameters = {"channel_id": [0], "language_hints": ["zh"]}
-            if mono:
-                parameters["diarization_enabled"] = True
+            parameters = {
+                "channel_id": [0], "language_hints": ["zh"], "diarization_enabled": True,
+            }
             submitted = _response_json(
                 client.post(
                     f"{base}/api/v1/services/audio/asr/transcription",
@@ -135,10 +181,12 @@ def transcript_segments(data: dict) -> list[dict]:
         for sentence in sentences:
             content = (sentence.get("text") or "").strip()
             if content:
+                speaker = sentence.get("speaker_id")
+                speaker = int(speaker) if str(speaker).isdecimal() else None
                 segments.append({
                     "start_ms": sentence.get("begin_time"),
                     "end_ms": sentence.get("end_time"),
-                    "speaker_id": sentence.get("speaker_id"),
+                    "speaker_id": speaker,
                     "text": content,
                 })
     return segments
@@ -147,10 +195,25 @@ def transcript_segments(data: dict) -> list[dict]:
 def render_raw_transcript(segments: list[dict]) -> str:
     lines = []
     for item in segments:
-        speaker_id = item["speaker_id"]
-        speaker = "说话人待确认" if speaker_id is None else f"说话人 {speaker_id}"
+        speaker = speaker_label(item["speaker_id"])
         timecode = ""
         if item["start_ms"] is not None and item["end_ms"] is not None:
             timecode = f"[{item['start_ms']}–{item['end_ms']} ms] "
         lines.append(f"{timecode}{speaker}：{item['text']}")
     return "\n".join(lines)
+
+
+def speaker_label(speaker_id: int | str | None) -> str:
+    return "说话人待确认" if speaker_id is None else f"说话人 {speaker_id}"
+
+
+def speaker_notice(segments: list[dict]) -> str | None:
+    speakers = {str(item["speaker_id"]) for item in segments if item["speaker_id"] is not None}
+    missing = sum(item["speaker_id"] is None for item in segments)
+    if not speakers:
+        return "未识别出说话人，请在确认转写时校对。"
+    if missing:
+        return f"有 {missing} 个片段的说话人待确认，请在确认转写时校对。"
+    if len(speakers) == 1:
+        return "只识别到 1 位说话人，请在确认转写时核对。"
+    return None

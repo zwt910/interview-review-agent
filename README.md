@@ -1,12 +1,13 @@
-# 面试复盘助手（后端 + 算法）
+# 面试复盘助手
 
-真实面试复盘工作台：上传对话与岗位（可选简历/注释/JD）→ 三步文本澄清 → 逐题分析 → 报告与单题多版本修订；可打成 **Windows 绿色版独立窗口**，也可源码用本地 Web；历史会话可回看且不重复调用模型。
+真实面试复盘与考前准备：上传文稿或录音，加上岗位（可选简历 / 注释 / JD）→ 三步文本澄清 → 逐题分析（合理回答默认先盖住）→ 可筛选段落的长篇报告与单题修订。另支持按简历和范围出题的面试准备，以及聚合多场复盘、完成重答和下一场验证的跨场复盘。可打成 **Windows 绿色版独立窗口**，也可源码用本地 Web；历史会话可回看且不重复调用模型。
 
 新人用户请先阅读根目录 [`使用说明.md`](使用说明.md)。
 
 | 文档 | 用途 |
 |------|------|
 | `docs/产品规格.md` | 当前生效的能力与规则（维护真相源） |
+| `docs/wiki/README.md` | 面向开发者的当前代码结构说明 |
 | `CHANGELOG.md` | 版本变更记录 |
 | `模型配置指南.md` | 设置页与模型配置 |
 | `产品介绍-产品经理视角.md` | 产品定位与设计叙事 |
@@ -48,10 +49,10 @@ main.py                  # CLI
 
 ### A. Windows 绿色版（发给别人用）
 
-在已装好依赖的开发机上构建：
+配置好授权服务后，使用实际 HTTPS 地址和打包公钥在开发机上构建。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -ActivationUrl "https://license.example.com" -ActivationPublicKey "<打包公钥>"
 ```
 
 产物：
@@ -59,7 +60,9 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 - 文件夹：`dist\InterviewReview\`（内含 `InterviewReview.exe`）
 - 压缩包：`dist\InterviewReview-vX.Y.Z-win64.zip`（版本见 `packaging\VERSION`）
 
-把 **zip**（或整个文件夹）发给对方即可：解压后双击 `InterviewReview.exe`，在侧边栏底部「设置」填写**自己的** API Key。无需安装 Python。包内为空白设置模板，不含构建者的密钥、会话或日志。每人建议单独一份文件夹；填过 Key 的目录不要再转发。未签名时 Windows / SmartScreen 可能提示拦截，选「仍要运行」即可。
+把 **zip**（或整个文件夹）发给对方即可：解压后双击 `InterviewReview.exe`，在侧边栏底部「设置」填写**自己的** API Key。无需安装 Python。首次使用 AI 功能前输入购买后收到的激活码。包内为空白设置模板，不含构建者的密钥、会话或日志。每人建议单独一份文件夹；填过 Key 的目录不要再转发。未签名时 Windows / SmartScreen 可能提示拦截，选「仍要运行」即可。
+
+绿色版首次使用 AI 功能前需输入购买后收到的激活码。两台设备可共用同一激活码（每码累计最多两台，绑定后不可解绑）。首次激活需要联网，激活后本机检查永久授权。AI 复盘和转写仍需要连接各自的服务。源码开发默认不强制授权；如需联调可自行配置 `INTERVIEW_ACTIVATION_URL` 与 `INTERVIEW_ACTIVATION_PUBLIC_KEY`。
 
 ### B. 源码开发
 
@@ -75,7 +78,7 @@ python run_web.py              # 浏览器 http://127.0.0.1:8000/
 #    源码也可选：copy .env.example .env 后填写 interview 作为回退
 ```
 
-页面能力：新建复盘 · 历史侧边栏 · 设置 · 报告/问答回看 · 重命名/删除/下载。
+页面能力：新建复盘（按 1→3 序号引导填写，文稿或录音）· 面试准备 · 跨场复盘与训练闭环 · 历史侧边栏 · 设置 · 逐题先想再看 · 长篇报告段落筛选 · 重命名/删除/下载。
 
 ### CLI（可选）
 
@@ -98,10 +101,12 @@ python main.py --show <session_id>
 
 ## 配置说明
 
-见 `config/llm_config.py` 与 `.env.example`：
+日常在侧边栏「设置」配置，写入 `config/settings.json`。打包版不读 `.env`。源码开发可以把根目录 `.env` 当作回退，见 `.env.example` 与 [`模型配置指南.md`](模型配置指南.md)。上传录音时，还要在设置页配置阿里云录音识别。
+
+开发机上这些环境变量仍可覆盖默认行为（见 `config/llm_config.py`）：
 
 - `interview`：API Key；`LLM_BASE_URL` / `LLM_MODEL` 等可覆盖（默认 DeepSeek）
-- `QA_ANALYSIS_CONCURRENCY`：逐题并发数
+- `QA_ANALYSIS_CONCURRENCY`：逐题并发数（默认 5；可按模型限额调整为 3–6）
 - `PERSIST_INTERMEDIATE`：是否额外写入 `output/` 兼容目录
 - `SESSIONS_DIR`：会话根目录（默认 `data/sessions`）
 - `LOG_DIR` / `LOG_LEVEL`：后台日志目录与级别（默认 `logs/` + INFO）

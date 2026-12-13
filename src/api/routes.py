@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from threading import Lock
@@ -10,15 +11,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, File, Form, HTTPException, Request, UploadFile
+from anyio import CancelScope
+from fastapi import Depends, APIRouter, BackgroundTasks, Body, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from src.api.activation import require_activation
 from config.asr_config import AUDIO_EXTENSIONS, MAX_AUDIO_BYTES, aliyun_credentials
 from config.llm_config import clear_config_caches, resolved_api_key
 from config.user_settings import apply_settings_payload, settings_public_dict
 from src.models.schemas import QAItem
-from src.models.session import SessionCreateResponse, SessionStatus
+from src.models.session import (
+    ReportSection,
+    SessionCreateResponse,
+    SessionStatus,
+    is_valid_session_id,
+    normalize_position,
+    normalize_session_metadata,
+)
 from src.parsers.docx_parser import parse_docx
 from src.parsers.exceptions import ParseError
 from src.pipeline.analysis_control import get_controller
@@ -43,7 +53,9 @@ from src.services.free_followup import (
 )
 from src.services.qa_analyzer import revise_one
 from src.services.report_generator import generate_review_markdown
+from src.services.review_insights import migrate_cross_history
 from src.storage.resume_notes_history import get_resume_notes_history_store
+from src.storage.resume_file_history import ResumeFileHistory
 from src.storage.session_store import ARTIFACT_FILES, get_session_store
 from src.utils.request_context import get_request_id, set_request_id, set_session_id, with_ctx
 
@@ -68,6 +80,13 @@ async def _read_upload(f: Optional[UploadFile]) -> tuple[Optional[bytes], Option
     return data, f.filename or "upload.bin"
 
 
+def _normalize_session_info_or_422(**fields) -> dict:
+    try:
+        return normalize_session_metadata(**fields)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
 def _assert_session_revisable(status: SessionStatus | str) -> None:
     st = status.value if isinstance(status, SessionStatus) else str(status)
     if st not in (SessionStatus.COMPLETED.value, SessionStatus.PAUSED.value):
@@ -75,6 +94,11 @@ def _assert_session_revisable(status: SessionStatus | str) -> None:
             status_code=409,
             detail="仅在分析已完成或已暂停时可修改/删除版本",
         )
+
+
+def _require_valid_session_id(session_id: str) -> None:
+    if not is_valid_session_id(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
 
 
 def _regenerate_review_md(session_id: str) -> str:
@@ -93,6 +117,14 @@ def _regenerate_review_md(session_id: str) -> str:
 
 class RenameBody(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
+
+
+class SessionInfoUpdateBody(BaseModel):
+    position: Optional[str] = None
+    company: Optional[str] = None
+    interview_round: Optional[str] = None
+    interview_date: Optional[str] = None
+    interview_result: Optional[str] = None
 
 
 class TextConfirmBody(BaseModel):
@@ -159,9 +191,10 @@ async def delete_resume_notes_history(item_id: str):
 
 
 @router.get("/sessions")
-async def list_sessions(limit: int = 50, offset: int = 0):
+async def list_sessions(limit: int = 50, offset: int = 0, include_all: bool = False):
     store = get_session_store()
-    items = store.list_sessions(limit=limit, offset=offset)
+    migrate_cross_history(store)
+    items = store.list_sessions(limit=None if include_all else limit, offset=offset)
     return {
         "total_returned": len(items),
         "sessions": [m.model_dump() for m in items],
@@ -170,37 +203,110 @@ async def list_sessions(limit: int = 50, offset: int = 0):
 
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
+    _require_valid_session_id(session_id)
     store = get_session_store()
     try:
         detail = store.get_detail(session_id)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="会话不存在") from None
     return detail.model_dump()
 
 
+@router.put("/sessions/{session_id}/report-sections")
+async def save_report_sections(session_id: str, sections: list[ReportSection] = Body(...)):
+    _require_valid_session_id(session_id)
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    store.save_json_artifact(session_id, "report_sections.json", list(dict.fromkeys(sections)))
+    return {"ok": True}
+
+
+class ReviewAnswerRevealBody(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+    revealed: bool
+
+
+@router.put("/sessions/{session_id}/review-answer-reveal")
+async def save_review_answer_reveal(session_id: str, body: ReviewAnswerRevealBody):
+    _require_valid_session_id(session_id)
+    store = get_session_store()
+    if not store.exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    path = store.artifacts_dir(session_id) / "revealed_review_answers.json"
+    revealed = set(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else set()
+    if body.revealed:
+        revealed.add(body.key)
+    else:
+        revealed.discard(body.key)
+    store.save_json_artifact(session_id, path.name, sorted(revealed))
+    return {"ok": True}
+
+
 @router.get("/sessions/{session_id}/meta")
 async def get_session_meta(session_id: str):
+    _require_valid_session_id(session_id)
     store = get_session_store()
     try:
         meta = store.get_meta(session_id)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="会话不存在") from None
     return meta.model_dump()
 
 
 @router.patch("/sessions/{session_id}")
 async def rename_session(session_id: str, body: RenameBody):
+    _require_valid_session_id(session_id)
     store = get_session_store()
     try:
         meta = store.rename(session_id, body.title)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="会话不存在") from None
     return meta.model_dump()
 
 
-@router.post("/sessions/{session_id}/analyses/{qa_id}/revise")
+@router.patch("/sessions/{session_id}/session-info")
+async def update_session_info(session_id: str, body: SessionInfoUpdateBody):
+    """编辑复盘场次信息；不触发解析、分析或状态变化。"""
+    if not is_valid_session_id(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    store = get_session_store()
+    try:
+        meta = store.get_meta(session_id)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    if meta.kind != "review":
+        raise HTTPException(status_code=400, detail="仅面试复盘支持场次信息")
+
+    provided = body.model_fields_set
+    if not provided:
+        return meta.model_dump()
+    if "position" in provided:
+        raw_position = (body.position or "").strip()
+        if not raw_position:
+            raise HTTPException(status_code=422, detail="面试岗位不能为空")
+        normalized_position = normalize_position(raw_position)
+    else:
+        normalized_position = meta.position
+
+    normalized = _normalize_session_info_or_422(
+        company=body.company if "company" in provided else meta.company,
+        interview_round=body.interview_round if "interview_round" in provided else meta.interview_round,
+        interview_date=body.interview_date if "interview_date" in provided else meta.interview_date,
+        interview_result=body.interview_result if "interview_result" in provided else meta.interview_result,
+    )
+    fields = {**normalized, "position": normalized_position}
+    try:
+        updated = store.update_meta_fields(session_id, **fields)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(status_code=404, detail="会话不存在") from None
+    return updated.model_dump()
+
+
+@router.post("/sessions/{session_id}/analyses/{qa_id}/revise", dependencies=[Depends(require_activation)])
 async def revise_analysis(session_id: str, qa_id: str, body: ReviseBody):
     """按用户要求基于指定版本重生成单题分析，并追加新版本。"""
+    _require_valid_session_id(session_id)
     store = get_session_store()
     if not store.exists(session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -456,7 +562,7 @@ async def delete_free_ask(session_id: str, item_id: str):
     }
 
 
-@router.post("/sessions/{session_id}/free-ask/{item_id}/generate")
+@router.post("/sessions/{session_id}/free-ask/{item_id}/generate", dependencies=[Depends(require_activation)])
 async def generate_free_ask(session_id: str, item_id: str):
     """生成或重新分析自由设问（丢弃该题旧版本，写入新 V1）。"""
     _require_api_key_configured()
@@ -566,7 +672,7 @@ async def generate_free_ask(session_id: str, item_id: str):
     }
 
 
-@router.post("/sessions/{session_id}/qa/{qa_id}/free-followup")
+@router.post("/sessions/{session_id}/qa/{qa_id}/free-followup", dependencies=[Depends(require_activation)])
 async def create_free_followup(session_id: str, qa_id: str, body: FreeFollowupBody):
     """对已分析题目发起自由追问（子题，可多层）。"""
     _require_api_key_configured()
@@ -758,22 +864,33 @@ async def _resolve_job_description(
 # =====================================================================
 
 
-@router.post("/sessions/wizard/start")
+@router.post("/sessions/wizard/start", dependencies=[Depends(require_activation)])
 async def wizard_start(
     background_tasks: BackgroundTasks,
     dialogue: UploadFile = File(..., description="面试对话文稿或录音"),
     position: str = Form(..., description="面试岗位（必填）"),
     resume: Optional[UploadFile] = File(None),
+    resume_history_id: Optional[str] = Form(None),
     resume_notes: Optional[str] = Form(None, description="简历注释（可选纯文本）"),
     job_description: Optional[str] = Form(None),
     jd_file: Optional[UploadFile] = File(None),
     title: Optional[str] = Form(None),
+    company: Optional[str] = Form(None),
+    interview_round: Optional[str] = Form(None),
+    interview_date: Optional[str] = Form(None),
+    interview_result: Optional[str] = Form(None),
 ):
     """上传文件 → 简历摘要 + 文稿转写，返回可编辑转写稿。"""
     _require_api_key_configured()
     pos = (position or "").strip()
     if not pos:
         raise HTTPException(status_code=400, detail="面试岗位为必填项")
+    session_info = _normalize_session_info_or_422(
+        company=company,
+        interview_round=interview_round,
+        interview_date=interview_date,
+        interview_result=interview_result,
+    )
 
     dialogue_name = dialogue.filename or "upload.bin"
     suffix = Path(dialogue_name).suffix.lower()
@@ -796,13 +913,21 @@ async def wizard_start(
             raise HTTPException(status_code=400, detail="对话文件为空")
 
     resume_bytes, resume_name = await _read_upload(resume)
+    wizard = ParseWizard()
+    history = ResumeFileHistory(wizard.store)
+    if resume_history_id:
+        if resume is not None:
+            raise HTTPException(400, "请只选一份简历")
+        try:
+            resume_bytes, resume_name = history.read(resume_history_id)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "历史简历已失效，请重新上传或选择本次不使用简历") from exc
     if resume_name and Path(resume_name).suffix.lower() not in (".pdf", ".docx"):
         raise HTTPException(status_code=400, detail="简历仅支持 .pdf / .docx")
 
     if is_audio and resume_name and not resume_bytes:
         raise HTTPException(status_code=422, detail="简历文件为空，请重新选择或移除简历")
     jd_text = await _resolve_job_description(job_description, jd_file)
-    wizard = ParseWizard()
     inputs = dict(
         dialogue_bytes=dialogue_bytes,
         dialogue_filename=dialogue_name,
@@ -815,10 +940,22 @@ async def wizard_start(
     )
     try:
         if not is_audio:
-            return wizard.start(**inputs)
-        data = wizard.start(**inputs, audio_mono=mono, prepare_only=True)
-        _queue_audio(background_tasks, data["session_id"], mono=mono)
-        return {**data, "workflow_step": "audio_uploading"}
+            data = wizard.start(**inputs)
+        else:
+            data = wizard.start(**inputs, audio_mono=mono, prepare_only=True)
+        wizard.store.update_meta_fields(data["session_id"], **session_info)
+        if is_audio:
+            _queue_audio(background_tasks, data["session_id"], mono=mono)
+        resume_parse_failed = any(
+            warning.startswith("简历解析失败：") for warning in data.get("warnings", [])
+        )
+        if resume is not None and resume_bytes and resume_name and not resume_parse_failed:
+            try:
+                history.add(resume_name, resume_bytes, data["session_id"])
+            except (OSError, ValueError):
+                logger.exception("无法保存简历历史")
+                data["resume_history_warning"] = "本次简历已提交，保存到简历历史失败"
+        return data
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     except RuntimeError as e:
@@ -826,6 +963,25 @@ async def wizard_start(
     except Exception as e:
         logger.exception("向导启动失败")
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
+
+
+@router.get("/resume-files/history")
+def list_resume_file_history():
+    try:
+        return ResumeFileHistory(get_session_store()).list_items()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "读取简历历史失败") from exc
+
+
+@router.delete("/resume-files/history/{item_id}")
+def delete_resume_file_history(item_id: str):
+    try:
+        removed = ResumeFileHistory(get_session_store()).delete(item_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "删除简历历史失败") from exc
+    if not removed:
+        raise HTTPException(404, "简历历史记录不存在")
+    return {"ok": True}
 
 
 def _queue_audio(
@@ -863,7 +1019,10 @@ def _run_audio(session_id: str, mono: bool, use_raw: bool) -> None:
         stage = store.get_meta(session_id).workflow_step
         logger.warning("录音工作流失败 session=%s stage=%s error_type=%s",
                        session_id, stage, type(exc).__name__)
-        message = "文稿整理未完成，可重试整理或使用原始转写。" if stage == "audio_cleanup" else "录音上传或识别未完成，请重试。"
+        message = {
+            "audio_preparing": "录音未能转换为单声道，可重试，或另传一份单声道录音。原文件仍在。",
+            "audio_cleanup": "文稿整理未完成，可重试整理或使用原始转写。",
+        }.get(stage, "录音上传或识别未完成，请重试。")
         store.mark_failed(session_id, message)
     finally:
         with _audio_jobs_lock:
@@ -882,12 +1041,13 @@ async def audio_status(session_id: str):
     return {
         "active": active,
         "step": meta.workflow_step,
+        "needs_mono_conversion": meta.audio_needs_mono_conversion,
         "error": meta.error,
         "raw_available": (store.artifacts_dir(session_id) / "audio_asr_result.json").exists(),
     }
 
 
-@router.post("/sessions/{session_id}/wizard/audio/retry")
+@router.post("/sessions/{session_id}/wizard/audio/retry", dependencies=[Depends(require_activation)])
 async def retry_audio(
     session_id: str, background_tasks: BackgroundTasks, use_raw: bool = False,
 ):
@@ -915,7 +1075,7 @@ async def retry_audio(
     return {"session_id": session_id}
 
 
-@router.post("/sessions/{session_id}/wizard/confirm-transcript")
+@router.post("/sessions/{session_id}/wizard/confirm-transcript", dependencies=[Depends(require_activation)])
 async def wizard_confirm_transcript(session_id: str, body: TextConfirmBody):
     """确认转写稿 → 澄清问题列表。"""
     _require_api_key_configured()
@@ -933,7 +1093,7 @@ async def wizard_confirm_transcript(session_id: str, body: TextConfirmBody):
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
 
 
-@router.post("/sessions/{session_id}/wizard/confirm-questions")
+@router.post("/sessions/{session_id}/wizard/confirm-questions", dependencies=[Depends(require_activation)])
 async def wizard_confirm_questions(session_id: str, body: TextConfirmBody):
     """确认问题列表 → 生成 QA markdown。"""
     _require_api_key_configured()
@@ -966,7 +1126,7 @@ async def wizard_go_back(session_id: str, body: WizardBackBody):
         raise HTTPException(status_code=500, detail=f"内部错误：{e}") from e
 
 
-@router.post("/sessions/{session_id}/wizard/analyze/stream")
+@router.post("/sessions/{session_id}/wizard/analyze/stream", dependencies=[Depends(require_activation)])
 async def wizard_analyze_stream(
     session_id: str, body: TextConfirmBody, request: Request
 ):
@@ -1025,7 +1185,8 @@ async def wizard_analyze_stream(
             raise
         finally:
             try:
-                await agen.aclose()
+                with CancelScope(shield=True):
+                    await agen.aclose()
             except Exception:
                 logger.debug(
                     with_ctx("关闭分析异步生成器时忽略异常", session_id=session_id),
@@ -1089,7 +1250,7 @@ async def wizard_analyze_pause(session_id: str):
     }
 
 
-@router.post("/sessions/{session_id}/wizard/analyze/resume")
+@router.post("/sessions/{session_id}/wizard/analyze/resume", dependencies=[Depends(require_activation)])
 async def wizard_analyze_resume(session_id: str):
     """继续逐题分析：从尚未完成的题目接着跑。"""
     store = get_session_store()
@@ -1130,7 +1291,7 @@ async def wizard_analyze_resume(session_id: str):
     }
 
 
-@router.post("/sessions/stream")
+@router.post("/sessions/stream", dependencies=[Depends(require_activation)])
 async def create_session_stream(
     dialogue: UploadFile = File(..., description="面试对话 .docx"),
     position: str = Form(..., description="面试岗位（必填）"),
@@ -1140,11 +1301,21 @@ async def create_session_stream(
     jd_file: Optional[UploadFile] = File(None, description="岗位 JD .docx（可选）"),
     title: Optional[str] = Form(None, description="会话标题（可选）"),
     persist: bool = Form(True),
+    company: Optional[str] = Form(None, description="公司（可选）"),
+    interview_round: Optional[str] = Form(None, description="面试轮次（可选）"),
+    interview_date: Optional[str] = Form(None, description="面试日期 YYYY-MM-DD（可选）"),
+    interview_result: Optional[str] = Form(None, description="面试结果（可选）"),
 ):
     """SSE 流式生成：progress / session / qa_done / done / error。"""
     pos = (position or "").strip()
     if not pos:
         raise HTTPException(status_code=400, detail="面试岗位为必填项")
+    session_info = _normalize_session_info_or_422(
+        company=company,
+        interview_round=interview_round,
+        interview_date=interview_date,
+        interview_result=interview_result,
+    )
 
     dialogue_bytes, dialogue_name = await _read_upload(dialogue)
     if not dialogue_bytes:
@@ -1184,6 +1355,8 @@ async def create_session_stream(
             persist=persist,
             save_session=True,
         ):
+            if ev.type == "session":
+                pipeline.store.update_meta_fields(ev.session_id, **session_info)
             yield event_to_sse(ev)
 
     return StreamingResponse(
@@ -1197,8 +1370,8 @@ async def create_session_stream(
     )
 
 
-@router.post("/sessions", response_model=SessionCreateResponse)
-@router.post("/review", response_model=SessionCreateResponse)
+@router.post("/sessions", response_model=SessionCreateResponse, dependencies=[Depends(require_activation)])
+@router.post("/review", response_model=SessionCreateResponse, dependencies=[Depends(require_activation)])
 async def create_session_review(
     dialogue: UploadFile = File(..., description="面试对话 .docx"),
     position: str = Form(..., description="面试岗位（必填）"),
@@ -1208,11 +1381,21 @@ async def create_session_review(
     jd_file: Optional[UploadFile] = File(None),
     title: Optional[str] = Form(None),
     persist: bool = Form(True),
+    company: Optional[str] = Form(None),
+    interview_round: Optional[str] = Form(None),
+    interview_date: Optional[str] = Form(None),
+    interview_result: Optional[str] = Form(None),
 ):
     """兼容旧接口：阻塞至全部完成。"""
     pos = (position or "").strip()
     if not pos:
         raise HTTPException(status_code=400, detail="面试岗位为必填项")
+    session_info = _normalize_session_info_or_422(
+        company=company,
+        interview_round=interview_round,
+        interview_date=interview_date,
+        interview_result=interview_result,
+    )
 
     dialogue_bytes, dialogue_name = await _read_upload(dialogue)
     if not dialogue_bytes:
@@ -1247,6 +1430,7 @@ async def create_session_review(
 
     assert meta is not None
     sid = meta.session_id
+    meta = pipeline.store.update_meta_fields(sid, **session_info)
     return SessionCreateResponse(
         session_id=sid,
         title=meta.title,

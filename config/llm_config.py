@@ -140,7 +140,7 @@ class AppSettings(BaseSettings):
 
     model_config = _settings_config()
 
-    qa_analysis_concurrency: int = Field(default=3, validation_alias="QA_ANALYSIS_CONCURRENCY")
+    qa_analysis_concurrency: int = Field(default=5, validation_alias="QA_ANALYSIS_CONCURRENCY")
     persist_intermediate: bool = Field(default=True, validation_alias="PERSIST_INTERMEDIATE")
     output_dir: Path = Field(default=PROJECT_ROOT / "output", validation_alias="OUTPUT_DIR")
     sessions_dir: Path = Field(

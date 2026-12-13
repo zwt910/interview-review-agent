@@ -16,12 +16,24 @@ from pathlib import Path
 from typing import Any, Optional
 
 from config.llm_config import PROJECT_ROOT, get_settings
-from src.models.schemas import AnalysisResult, PipelineResult, PrepState, QAItem, ResumeSummary
+from src.models.schemas import (
+    AnalysisResult,
+    MemoryState,
+    PipelineResult,
+    PrepState,
+    QAItem,
+    ResumeSummary,
+)
 from src.models.session import (
     SessionDetail,
     SessionMeta,
     SessionStatus,
+    default_memory_title,
     default_session_title,
+    is_valid_session_id,
+    normalize_direction_key,
+    normalize_position,
+    normalize_session_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,7 +55,24 @@ ARTIFACT_FILES = {
     "interview_review.md",
     "free_ask_bank.json",
     "prep_state.json",
+    "memory_state.json",
 }
+
+
+def _derived_cross_training_status(state: dict) -> str:
+    cycles = state.get("cycles") if isinstance(state.get("cycles"), list) else []
+    active_id = state.get("active_cycle_id")
+    if active_id:
+        active = next(
+            (item for item in cycles if isinstance(item, dict) and item.get("cycle_id") == active_id),
+            None,
+        )
+        if active and active.get("status"):
+            return str(active["status"])
+    for cycle in reversed(cycles):
+        if isinstance(cycle, dict) and cycle.get("status"):
+            return str(cycle["status"])
+    return "not_started"
 
 
 class SessionStore:
@@ -55,7 +84,17 @@ class SessionStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def session_dir(self, session_id: str) -> Path:
-        return self.root / session_id
+        if not is_valid_session_id(session_id):
+            raise ValueError("非法会话 ID")
+        root = self.root.resolve()
+        candidate = (root / session_id).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            raise ValueError("非法会话 ID") from None
+        if candidate == root:
+            raise ValueError("非法会话 ID")
+        return candidate
 
     def meta_path(self, session_id: str) -> Path:
         return self.session_dir(session_id) / "meta.json"
@@ -77,24 +116,46 @@ class SessionStore:
         has_resume_notes: bool = False,
         session_id: Optional[str] = None,
         kind: str = "review",
+        company: Optional[str] = None,
+        interview_round: Optional[str] = None,
+        interview_date: Optional[str] = None,
+        interview_result: Optional[str] = None,
     ) -> SessionMeta:
         sid = session_id or uuid.uuid4().hex[:12]
         if self.exists(sid):
             raise ValueError(f"会话已存在: {sid}")
+
+        session_kind = kind if kind in ("review", "prep", "memory") else "review"
+        if session_kind == "memory" and not str(position or "").strip():
+            raise ValueError("面试岗位为必填项")
 
         d = self.session_dir(sid)
         d.mkdir(parents=True, exist_ok=False)
         self.artifacts_dir(sid).mkdir(parents=True, exist_ok=True)
         self.uploads_dir(sid).mkdir(parents=True, exist_ok=True)
 
-        session_kind = kind if kind in ("review", "prep") else "review"
+        metadata = normalize_session_metadata(
+            company=company,
+            interview_round=interview_round,
+            interview_date=interview_date,
+            interview_result=interview_result,
+        )
+        normalized_position = normalize_position(position)
+        resolved_title = (title or "").strip()
+        if not resolved_title:
+            resolved_title = (
+                default_memory_title(position=normalized_position)
+                if session_kind == "memory"
+                else default_session_title(position=position, dialogue_filename=dialogue_filename)
+            )
         meta = SessionMeta(
             session_id=sid,
-            title=title
-            or default_session_title(position=position, dialogue_filename=dialogue_filename),
+            title=resolved_title,
             kind=session_kind,
             status=SessionStatus.PENDING,
-            position=position or "待确认",
+            position=normalized_position,
+            direction_key=normalize_direction_key(normalized_position),
+            **metadata,
             has_resume=bool(resume_filename),
             has_job_description=has_job_description,
             has_resume_notes=has_resume_notes,
@@ -142,6 +203,8 @@ class SessionStore:
 
     def update_meta_fields(self, session_id: str, **fields: Any) -> SessionMeta:
         meta = self.get_meta(session_id)
+        if "position" in fields and "direction_key" not in fields:
+            fields["direction_key"] = normalize_direction_key(str(fields["position"] or ""))
         for k, v in fields.items():
             if hasattr(meta, k):
                 setattr(meta, k, v)
@@ -429,6 +492,64 @@ class SessionStore:
         self._write_meta(meta)
         return meta
 
+    def save_cross_review(
+        self, result: dict, *, session_id: str | None = None, created_at: str | None = None,
+    ) -> SessionMeta:
+        """先保存跨场结果，再发布可列出的元数据。"""
+        sid = session_id or uuid.uuid4().hex[:12]
+        if self.exists(sid):
+            return self.get_meta(sid)
+        timestamp = created_at or datetime.now().isoformat(timespec="microseconds")
+        sources = result.get("sources") or []
+        scene_count = len(sources)
+        scope = result.get("scope") or {}
+        directions = scope.get("directions") or []
+        if scope.get("mode") == "mixed" or len(directions) > 1:
+            direction_label = "混合方向"
+        elif directions:
+            direction_label = directions[0].get("position") or "待确认"
+        else:
+            direction_label = "未补充"
+        meta = SessionMeta(
+            session_id=sid,
+            kind="cross",
+            title=f"跨场训练 · {direction_label} · {scene_count}场 · {timestamp[:10]}",
+            position=direction_label,
+            status=SessionStatus.COMPLETED,
+            workflow_step="done",
+            training_status="not_started",
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        self.save_json_artifact(sid, "cross_review.json", result)
+        self._write_meta(meta)
+        return meta
+
+    def load_cross_training_state(self, session_id: str) -> dict | None:
+        if not self.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        path = self.artifacts_dir(session_id) / "training_state.json"
+        if not path.exists():
+            return None
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("训练状态损坏 %s: %s", session_id, e)
+            return None
+        return value if isinstance(value, dict) else None
+
+    def save_cross_training_state(self, session_id: str, state: dict) -> None:
+        if not self.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        path = self.artifacts_dir(session_id) / "training_state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def rename(self, session_id: str, title: str) -> SessionMeta:
         meta = self.get_meta(session_id)
         meta.title = (title or "").strip() or meta.title
@@ -437,31 +558,46 @@ class SessionStore:
         return meta
 
     def exists(self, session_id: str) -> bool:
+        if not is_valid_session_id(session_id):
+            return False
         return self.meta_path(session_id).is_file()
 
     def get_meta(self, session_id: str) -> SessionMeta:
+        if not is_valid_session_id(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
         path = self.meta_path(session_id)
         if not path.exists():
             raise FileNotFoundError(f"会话不存在: {session_id}")
         data = json.loads(path.read_text(encoding="utf-8"))
         return SessionMeta.model_validate(data)
 
-    def list_sessions(self, *, limit: int = 100, offset: int = 0) -> list[SessionMeta]:
+    def list_sessions(self, *, limit: int | None = 100, offset: int = 0) -> list[SessionMeta]:
         items: list[SessionMeta] = []
         if not self.root.exists():
             return []
         for d in self.root.iterdir():
-            if not d.is_dir():
+            if not d.is_dir() or not is_valid_session_id(d.name):
                 continue
-            meta_file = d / "meta.json"
+            try:
+                safe_dir = self.session_dir(d.name)
+            except (OSError, ValueError):
+                continue
+            meta_file = safe_dir / "meta.json"
             if not meta_file.exists():
                 continue
             try:
-                items.append(SessionMeta.model_validate(json.loads(meta_file.read_text(encoding="utf-8"))))
+                meta = SessionMeta.model_validate(json.loads(meta_file.read_text(encoding="utf-8")))
+                if meta.kind == "cross":
+                    training_state = self.load_cross_training_state(meta.session_id)
+                    if isinstance(training_state, dict):
+                        meta = meta.model_copy(update={
+                            "training_status": _derived_cross_training_status(training_state),
+                        })
+                items.append(meta)
             except Exception as e:
-                logger.warning("跳过损坏会话 %s: %s", d.name, e)
+                logger.warning("跳过损坏会话 %s: %s", safe_dir.name, e)
         items.sort(key=lambda m: m.updated_at, reverse=True)
-        return items[offset : offset + limit]
+        return items[offset:] if limit is None else items[offset : offset + limit]
 
     def get_detail(self, session_id: str) -> SessionDetail:
         meta = self.get_meta(session_id)
@@ -522,6 +658,16 @@ class SessionStore:
                 prep = PrepState()
         elif (meta.kind or "review") == "prep":
             prep = PrepState()
+        memory = None
+        memory_raw = _read_json("memory_state.json")
+        if isinstance(memory_raw, dict):
+            try:
+                memory = MemoryState.model_validate(memory_raw)
+            except Exception as e:
+                logger.warning("凭记忆状态无法读取 %s: %s", session_id, e)
+                memory = MemoryState()
+        elif (meta.kind or "review") == "memory":
+            memory = MemoryState()
 
         free_ask_bank = []
         for x in free_ask_bank_raw:
@@ -544,6 +690,8 @@ class SessionStore:
             analyses=analyses,
             interview_qa_md=_read_text("interview_qa.md"),
             interview_review_md=_read_text("interview_review.md"),
+            report_sections=_read_json("report_sections.json"),
+            revealed_review_answers=_read_json("revealed_review_answers.json") or [],
             dialogue_raw=_read_text("dialogue_raw.txt"),
             resume_raw=_read_text("resume_raw.txt"),
             job_description=_read_text("job_description.txt"),
@@ -553,6 +701,7 @@ class SessionStore:
             free_ask_bank=free_ask_bank,
             artifact_names=artifact_names,
             prep=prep,
+            memory=memory,
         )
 
     def load_prep_state(self, session_id: str) -> PrepState:
@@ -572,6 +721,24 @@ class SessionStore:
 
     def save_prep_state(self, session_id: str, state: PrepState) -> None:
         self.save_json_artifact(session_id, "prep_state.json", state.model_dump())
+
+    def load_memory_state(self, session_id: str) -> MemoryState:
+        if not self.exists(session_id):
+            raise FileNotFoundError(f"会话不存在: {session_id}")
+        path = self.artifacts_dir(session_id) / "memory_state.json"
+        if not path.exists():
+            return MemoryState()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("凭记忆状态损坏 %s: %s", session_id, e)
+            return MemoryState()
+        if not isinstance(data, dict):
+            return MemoryState()
+        return MemoryState.model_validate(data)
+
+    def save_memory_state(self, session_id: str, state: MemoryState) -> None:
+        self.save_json_artifact(session_id, "memory_state.json", state.model_dump())
 
     def get_artifact_path(self, session_id: str, name: str) -> Path:
         if name not in ARTIFACT_FILES:

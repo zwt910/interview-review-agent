@@ -14,6 +14,8 @@ def is_packaged() -> bool:
 def get_project_root() -> Path:
     """软件根目录：绿色版为 exe 所在文件夹（可写：config/data/logs）；源码为仓库根。"""
     if is_packaged():
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "InterviewReview"
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 

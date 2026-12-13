@@ -7,14 +7,24 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 import time
 import uuid
+from collections.abc import Iterable
 from typing import Optional
 
 from config.asr_config import TEXT_OUTPUT_TOKENS
 from prompts import render_prompt
-from src.services.aliyun_asr import RecognitionFailed, recognize, render_raw_transcript, transcript_segments
+from src.services.aliyun_asr import (
+    RecognitionFailed,
+    prepare_mono_audio,
+    recognize,
+    render_raw_transcript,
+    speaker_label,
+    speaker_notice,
+    transcript_segments,
+)
 from src.llm.client import get_llm_client_for
 from src.models.schemas import ResumeSummary
 from src.models.session import SessionMeta, SessionStatus, default_session_title
@@ -32,6 +42,22 @@ from src.utils.request_context import set_session_id, with_ctx
 from src.utils.resume_notes import normalize_resume_notes
 
 logger = logging.getLogger(__name__)
+
+_MISSING_AUDIO_SEGMENTS = re.compile(
+    r"^\s*(?:(?:好的|抱歉|对不起|sorry)[，,。.!！]\s*)?"
+    r"(?:请(?:先)?(?:提供|给出|粘贴|发送)|未收到|未提供|缺少|please (?:provide|paste|send)|missing)"
+    r"[^\n]*\bsegments_json\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SPEAKER_LINE = re.compile(r"^\s*(说话人 [0-9]+|说话人待确认)[：:]", re.MULTILINE)
+
+
+def _speaker_turns(labels: Iterable[str]) -> list[str]:
+    turns: list[str] = []
+    for label in labels:
+        if not turns or label == "说话人待确认" or turns[-1] != label:
+            turns.append(label)
+    return turns
 
 
 class ParseWizard:
@@ -117,13 +143,16 @@ class ParseWizard:
                     )
 
         if prepare_only:
+            stage = "audio_uploading" if audio_mono else "audio_preparing"
             self.store.update_meta_fields(
-                session_id, status=SessionStatus.RUNNING, workflow_step="audio_uploading"
+                session_id, status=SessionStatus.RUNNING, workflow_step=stage,
+                audio_needs_mono_conversion=audio_mono is False,
             )
-            return {"session_id": session_id}
+            return {"session_id": session_id, "workflow_step": stage}
 
+        notice = None
         if is_audio:
-            dialogue_text = self._read_or_recognize_audio(session_id, dialogue_filename, audio_mono)
+            dialogue_text, notice = self._read_or_recognize_audio(session_id, dialogue_filename, audio_mono)
         else:
             try:
                 dialogue_parse = extract_text_from_file(
@@ -231,6 +260,7 @@ class ParseWizard:
             title=final_title,
             error=None,
             warnings=warnings,
+            audio_speaker_notice=notice,
         )
 
         logger.info(
@@ -248,11 +278,12 @@ class ParseWizard:
             "position": position,
             "workflow_step": "transcript",
             "cleaned_transcript": transcript,
+            "audio_speaker_notice": notice,
             "warnings": warnings,
             "message": "请核对转写文稿，可编辑后点击下一步",
         }
 
-    def _read_or_recognize_audio(self, session_id: str, filename: str, mono: bool) -> str:
+    def _read_or_recognize_audio(self, session_id: str, filename: str, mono: bool) -> tuple[str, str | None]:
         artifacts = self.store.artifacts_dir(session_id)
         raw_result = artifacts / "audio_asr_result.json"
         task_file = artifacts / "audio_asr_task.txt"
@@ -265,12 +296,18 @@ class ParseWizard:
                 self.store.save_text_artifact(session_id, task_file.name, value)
                 self.store.update_meta_fields(session_id, workflow_step="audio_recognizing")
 
+            uploads = self.store.uploads_dir(session_id)
+            path = uploads / f"dialogue{Path(filename).suffix.lower()}"
+            if not task_id and not mono:
+                self.store.update_meta_fields(
+                    session_id, workflow_step="audio_preparing", audio_needs_mono_conversion=True,
+                )
+                path = prepare_mono_audio(path, uploads / "dialogue_asr_mono.m4a")
             self.store.update_meta_fields(
-                session_id, workflow_step="audio_recognizing" if task_id else "audio_uploading"
+                session_id, workflow_step="audio_recognizing" if task_id else "audio_uploading",
             )
-            path = self.store.uploads_dir(session_id) / f"dialogue{Path(filename).suffix.lower()}"
             try:
-                data = recognize(path, mono=mono, task_id=task_id, on_task=save_task)
+                data = recognize(path, task_id=task_id, on_task=save_task)
             except RecognitionFailed:
                 task_file.unlink(missing_ok=True)
                 raise
@@ -279,13 +316,16 @@ class ParseWizard:
                 raise ValueError("录音中没有识别到可用的对话")
             self.store.save_json_artifact(session_id, raw_result.name, data)
 
-        raw = render_raw_transcript(transcript_segments(data))
+        segments = transcript_segments(data)
+        raw = render_raw_transcript(segments)
         self.store.save_text_artifact(session_id, "dialogue_raw.txt", raw)
-        return raw
+        return raw, speaker_notice(segments)
 
     def _clean_audio(self, session_id: str) -> str:
         path = self.store.artifacts_dir(session_id) / "audio_asr_result.json"
         segments = transcript_segments(json.loads(path.read_text(encoding="utf-8")))
+        if not segments:
+            raise ValueError("录音中没有识别到可整理的对话")
         llm = get_llm_client_for("dialogue")
         chunks: list[list[dict]] = [[]]
         size = 0
@@ -301,9 +341,16 @@ class ParseWizard:
             prompt = render_prompt(
                 "audio_transcript_cleanup", segments_json=json.dumps(chunk, ensure_ascii=False)
             )
-            cleaned.append(llm.chat(
+            transcript = llm.chat(
                 prompt, temperature=0.1, max_tokens=TEXT_OUTPUT_TOKENS, require_complete=True,
-            ))
+            ).strip()
+            if not transcript or _MISSING_AUDIO_SEGMENTS.search(transcript):
+                raise RuntimeError("模型未返回可校对的对话文稿")
+            expected = _speaker_turns(speaker_label(segment["speaker_id"]) for segment in chunk)
+            if _speaker_turns(_SPEAKER_LINE.findall(transcript)) != expected:
+                logger.warning(with_ctx("整理结果改变了录音说话人标记，保留该段原始转写"))
+                transcript = render_raw_transcript(chunk)
+            cleaned.append(transcript)
         return "\n\n".join(cleaned)
 
     @staticmethod
@@ -490,6 +537,7 @@ class ParseWizard:
                 "session_id": session_id,
                 "workflow_step": "transcript",
                 "cleaned_transcript": detail.cleaned_transcript or "",
+                "audio_speaker_notice": detail.meta.audio_speaker_notice,
                 "message": "已返回转写确认；当前问题草稿已保存",
             }
 

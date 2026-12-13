@@ -18,10 +18,13 @@ config/settings.json
 
 # 运行产物
 output/
-data/sessions/
-data/resume_notes_history.json
+data/
 logs/
 web/e2e_fixtures/
+.pytest_tmp/
+.screenshots/
+preview-*/
+*.lnk
 
 # 本地测试脚本（不入库）
 scripts/
@@ -29,6 +32,21 @@ scripts/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# 协作与营销物料（不入库）
+.agents/
+.codex/
+codex-context-meter/
+营销运营/
+测试材料/
+布局UI图/
+Mac版交付/
+卖家发码工具/
+
+# 官方机密（不入库）
+docs/官方部署与Windows发版手册.md
+packaging/issue_activation_gui.py
+packaging/interview-issue-code
 
 # 系统
 .DS_Store

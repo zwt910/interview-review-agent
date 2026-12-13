@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -122,12 +123,31 @@ def _copy_text_win32(text: str) -> None:
 
 
 class _DesktopJsApi:
-    """供页面调用的桌面桥：把正文写入系统剪贴板。"""
+    """供页面调用的桌面剪贴板和报告保存接口。"""
+
+    def save_review_report(self, text: str) -> dict:
+        import webview
+
+        try:
+            paths = webview.windows[0].create_file_dialog(
+                webview.SAVE_DIALOG, save_filename="interview_review.md",
+                file_types=("Markdown (*.md)",),
+            )
+            if not paths:
+                return {"cancelled": True}
+            path = paths if isinstance(paths, str) else paths[0]
+            Path(path).write_text(text, encoding="utf-8")
+            return {"ok": True}
+        except (OSError, RuntimeError) as error:
+            return {"ok": False, "error": str(error)}
 
     def copy_text(self, text: str) -> dict:
         try:
             if sys.platform == "win32":
                 _copy_text_win32(str(text or ""))
+            elif sys.platform == "darwin":
+                subprocess.run(["/usr/bin/pbcopy"], input=str(text or "").encode("utf-8"),
+                               check=True, timeout=5)
             else:
                 # 非 Windows 桌面极少用；尽量走 tk 剪贴板
                 import tkinter as tk
@@ -148,7 +168,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="启动面试复盘助手桌面窗口")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.smoke_test:
+        import webview
+        from src.api.app import app
+        from src.services.aliyun_asr import _ffmpeg_executable
+
+        subprocess.run([_ffmpeg_executable(), "-version"], check=True, timeout=15)
+        return 0 if app and webview else 1
 
     from config.llm_config import (
         clear_config_caches,
@@ -184,9 +213,10 @@ def main() -> int:
                 print("源码开发也可在 .env 中配置 interview 作为回退。")
 
     import uvicorn
+    from src.api.app import app
 
     config = uvicorn.Config(
-        "src.api.app:app",
+        app,
         host=host,
         port=port,
         log_level=(settings.log_level or "info").lower(),

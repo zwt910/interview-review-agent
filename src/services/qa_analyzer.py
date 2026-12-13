@@ -13,8 +13,9 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Protocol
 
 from config.llm_config import get_llm_config_analysis, get_settings
 from prompts import render_prompt
@@ -27,7 +28,15 @@ from src.utils.resume_notes import normalize_resume_notes
 
 logger = logging.getLogger(__name__)
 
+
+class AsyncSlot(Protocol):
+    async def __aenter__(self): ...
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None: ...
+
+
 OnQADone = Callable[[int, int, QAItem, AnalysisResult], Awaitable[None]]
+OnRateLimit = Callable[[], Awaitable[None]]
 
 _SECTION_RE = re.compile(
     r"###\s*([1-4])[\.、．]?\s*(?P<title>[^\n]*)\n(?P<body>[\s\S]*?)(?=\n###\s*[1-4][\.、．]?|\Z)"
@@ -177,7 +186,8 @@ async def _analyze_one(
     job_description: str,
     resume_notes: str = "",
     client: LLMClient,
-    semaphore: asyncio.Semaphore,
+    on_rate_limit: Optional[OnRateLimit] = None,
+    semaphore: Optional[AsyncSlot] = None,
 ) -> AnalysisResult:
     """单题两步串行分析；job_description / resume_notes 应为会话级语义压缩后的 JSON 字符串。"""
     pos = position or "待确认"
@@ -187,7 +197,7 @@ async def _analyze_one(
     step1_max = int(getattr(analysis_cfg, "step1_max_tokens", None) or analysis_cfg.max_tokens)
     step2_max = int(getattr(analysis_cfg, "step2_max_tokens", None) or analysis_cfg.max_tokens)
 
-    async with semaphore:
+    async with (semaphore or nullcontext()):
         try:
             # —— 第一步：考察点（无原答、无简历；JD 用压缩结果 + 保险丝）——
             jd1 = _clip_text(jd_full, _JD_STEP1_FUSE)
@@ -202,6 +212,7 @@ async def _analyze_one(
                 p1,
                 system="你是面试复盘分析助手，只输出「问题考察点」一段 markdown。",
                 max_tokens=step1_max,
+                on_rate_limit=on_rate_limit,
             )
             assessment = _extract_section_body(raw1, "1")
             if not assessment:
@@ -231,6 +242,7 @@ async def _analyze_one(
                 p2,
                 system="你是面试复盘分析助手，只输出「原回答不妥之处」与「合理回答」两段 markdown。",
                 max_tokens=step2_max,
+                on_rate_limit=on_rate_limit,
             )
             issues_raw = _extract_section_body(raw2, "3")
             # 若模型把两段都合在一起，优先用正则分节；否则整段当 issues 风险高——再扫一遍 section 4

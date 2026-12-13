@@ -10,12 +10,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261207g" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261212n" />
   <!-- marked 本地托管：外网 CDN 偶发失败时整段会掉进深色 pre，结果页会黑底 -->
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.min.js"></script>
-  <script defer src="/static/js/app.js?v=20261208c"></script>
+  <script defer src="/static/js/activation.js?v=code-only"></script>
+  <script defer src="/static/js/app.js?v=20261212n"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -36,13 +37,34 @@
       <nav class="sidebar-actions" aria-label="新建">
         <button type="button" class="btn-primary btn-block" id="btn-new">新建复盘</button>
         <button type="button" class="btn-secondary btn-block" id="btn-prep">面试准备</button>
+        <button type="button" class="btn-secondary btn-block" id="btn-memory">凭记忆复盘</button>
       </nav>
 
-      <div class="sidebar-label" id="sidebar-label">历史会话</div>
+      <button type="button" class="btn-secondary btn-block" id="btn-cross-insight">跨场复盘</button>
+      <div class="history-heading">
+        <div class="sidebar-label" id="sidebar-label">历史记录</div>
+        <div class="history-picker" id="history-picker">
+          <button type="button" id="history-picker-trigger" class="history-picker-trigger"
+            aria-haspopup="menu" aria-expanded="false" aria-controls="history-picker-menu"
+            aria-label="历史分类：复盘">
+            <span id="history-picker-label">复盘</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div class="history-picker-menu" id="history-picker-menu" role="menu" aria-label="历史分类" hidden>
+            <button type="button" role="menuitemradio" data-history-kind="review" aria-checked="true" tabindex="-1">复盘</button>
+            <button type="button" role="menuitemradio" data-history-kind="cross" aria-checked="false" tabindex="-1">跨场复盘</button>
+            <button type="button" role="menuitemradio" data-history-kind="prep" aria-checked="false" tabindex="-1">面试准备</button>
+            <button type="button" role="menuitemradio" data-history-kind="memory" aria-checked="false" tabindex="-1">凭记忆复盘</button>
+          </div>
+        </div>
+      </div>
       <div class="session-list" id="session-list" role="list" aria-labelledby="sidebar-label"></div>
 
       <footer class="sidebar-foot">
         <button type="button" class="btn-settings" id="btn-settings">设置</button>
+        <button type="button" class="btn-settings" id="btn-activation" hidden>授权</button>
         <p>不脱敏 · 请注意隐私</p>
         <p class="muted">数据保存在本机 data/sessions</p>
       </footer>
@@ -65,6 +87,22 @@
       </section>
     </main>
   </div>
+
+  <dialog id="activation-dialog" aria-labelledby="activation-title">
+    <form id="activation-form">
+      <h2 id="activation-title">设备授权</h2>
+      <p>本机首次激活需要联网，激活后授权长期有效。每个激活码累计最多激活 2 台设备，激活后无法解绑。请妥善保管激活码。</p>
+      <p id="activation-message" role="status"></p>
+      <div id="activation-fields" hidden>
+        <label for="activation-code">激活码</label>
+        <input id="activation-code" name="code" maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </div>
+      <div class="settings-actions">
+        <button type="submit" class="btn-primary" id="activation-submit" hidden>激活本机</button>
+        <button type="button" class="btn-ghost" id="activation-close">关闭</button>
+      </div>
+    </form>
+  </dialog>
 
   <div class="toast-host" id="toast-host" aria-live="polite"></div>
 </body>
